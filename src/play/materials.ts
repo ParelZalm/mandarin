@@ -95,10 +95,12 @@ export function pithMaterial(tex: FruitTextures, translucent: boolean): THREE.Me
  * The peel. Procedural, so it needs no UVs: every vertex carries its rest position on the fruit (aRest, in
  * fruit radii), and the pattern is evaluated there, so it stays glued to the strip however it bends.
  * aInfo.x: 0 = outer skin, 1 = inner pith, 2 = cut edge; aInfo.y = depth through the rind on the edge (0 outer .. 1 inner).
+ * aFade: 1 solid .. 0 gone (a cut-off piece fades out; the material is transparent for that, opaque everywhere else).
  */
 export function rindMaterial(tex: FruitTextures): THREE.MeshMatcapMaterial {
   const m = new THREE.MeshMatcapMaterial({ matcap: tex.matcap, color: new THREE.Color(tex.gain, tex.gain, tex.gain), side: THREE.DoubleSide });
   m.toneMapped = false;
+  m.transparent = true; // only a fading piece is see-through: everything else has alpha 1 and still writes depth
   const peel = { uFrontU: { value: 0 }, uStarted: { value: 0 } }; // set by PeelMesh: spiral position of the peel front
   m.userData.peel = peel;
   if (/[#&]dbg/.test(location.hash)) m.defines = { PEEL_DEBUG: 1 }; // review: outer red, inner green, edges blue
@@ -108,19 +110,20 @@ export function rindMaterial(tex: FruitTextures): THREE.MeshMatcapMaterial {
     sh.vertexShader = sh.vertexShader
       .replace(
         "#include <common>",
-        "#include <common>\nattribute vec3 aRest;\nattribute vec2 aInfo;\nattribute vec3 aEdge;\nuniform float uFrontU;\nuniform float uStarted;\nvarying vec3 vRest;\nvarying vec2 vInfo;\nvarying vec4 vEdge;",
+        "#include <common>\nattribute vec3 aRest;\nattribute vec2 aInfo;\nattribute vec3 aEdge;\nuniform float uFrontU;\nuniform float uStarted;\nvarying vec3 vRest;\nvarying vec2 vInfo;\nvarying vec4 vEdge;\nattribute float aFade;\nvarying float vFade;",
       )
       // vEdge: distance to the upper / lower edge, and whether that edge has been torn open (the strip above has
       // come off, or this part of the strip itself has)
       .replace(
         "#include <begin_vertex>",
-        "#include <begin_vertex>\nvRest = aRest;\nvInfo = aInfo;\nvEdge = vec4(aEdge.xy, uStarted * (1.0 - step(uFrontU + 1.0, aEdge.z)), 1.0 - step(uFrontU, aEdge.z));",
+        "#include <begin_vertex>\nvRest = aRest;\nvInfo = aInfo;\nvFade = aFade;\nvEdge = vec4(aEdge.xy, uStarted * (1.0 - step(uFrontU + 1.0, aEdge.z)), 1.0 - step(uFrontU, aEdge.z));",
       );
     sh.fragmentShader = sh.fragmentShader
-      .replace("#include <common>", "#include <common>\nuniform sampler2D uSpec;\nvarying vec3 vRest;\nvarying vec2 vInfo;\nvarying vec4 vEdge;\nfloat gH;\nfloat gGloss;\n" + GLSL_NOISE)
+      .replace("#include <common>", "#include <common>\nuniform sampler2D uSpec;\nvarying vec3 vRest;\nvarying vec2 vInfo;\nvarying vec4 vEdge;\nvarying float vFade;\nfloat gH;\nfloat gGloss;\n" + GLSL_NOISE)
       .replace("#include <color_fragment>", /* glsl */ `#include <color_fragment>
         {
           vec3 p = vRest;
+          if (vFade < 0.004) discard; // a cut-off piece fades out (alpha below)
           vec3 d = normalize(p);
           float side = vInfo.x;
           // flavedo: deep orange, slightly mottled, with a dense field of oil-gland pores
@@ -171,6 +174,7 @@ export function rindMaterial(tex: FruitTextures): THREE.MeshMatcapMaterial {
           col = side < 0.5 ? vec3(0.6, 0.1, 0.05) : side < 1.5 ? vec3(0.05, 0.5, 0.1) : vec3(0.1, 0.2, 0.9);
           #endif
           diffuseColor.rgb *= col;                                        // diffuse = matcap gain
+          diffuseColor.a *= vFade;
         }`)
       .replace("#include <normal_fragment_maps>", /* glsl */ `#include <normal_fragment_maps>
         {
@@ -183,6 +187,24 @@ export function rindMaterial(tex: FruitTextures): THREE.MeshMatcapMaterial {
       .replace(
         "vec3 outgoingLight = diffuseColor.rgb * matcapColor.rgb;",
         "vec3 outgoingLight = diffuseColor.rgb * matcapColor.rgb + texture2D(uSpec, normal.xy * 0.495 + 0.5).rgb * gGloss;",
+      );
+  };
+  return m;
+}
+
+/** Shadow pass for the peel: plain depth, except that a fading piece lets light through in a fine grain, which the
+ *  soft shadow blurs into a shadow that fades with it. */
+export function rindDepthMaterial(): THREE.MeshDepthMaterial {
+  const m = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+  m.onBeforeCompile = (sh) => {
+    sh.vertexShader = sh.vertexShader
+      .replace("#include <common>", "#include <common>\nattribute float aFade;\nvarying float vFade;")
+      .replace("#include <begin_vertex>", "#include <begin_vertex>\nvFade = aFade;");
+    sh.fragmentShader = sh.fragmentShader
+      .replace("#include <common>", "#include <common>\nvarying float vFade;")
+      .replace(
+        "void main() {",
+        "void main() {\n  if (vFade < 0.999 && fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453) > vFade) discard;",
       );
   };
   return m;

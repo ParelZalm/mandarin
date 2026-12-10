@@ -91,6 +91,7 @@ export class PeelSim {
   readonly nodeU: Float32Array; // spiral parameter per node (turns)
   readonly nodeArc: Float32Array; // arc length along the centre line per node
   readonly w: Float32Array; // inverse mass: 1 free, 0 pinned
+  readonly dead: Uint8Array; // per particle: 1 = taken out of the simulation for good (retire)
   readonly cap: [number, number]; // first particle of the top / bottom cap (centre, ring at half radius, rim)
   readonly partNode: Int32Array; // strip node each particle belongs to (caps count as the end nodes)
   front = 0;
@@ -161,6 +162,7 @@ export class PeelSim {
     this.P = new Float32Array(this.np * 3);
     this.Q = new Float32Array(this.np * 3);
     this.w = new Float32Array(this.np);
+    this.dead = new Uint8Array(this.np);
     // collision triangles: two per quad of the strip, and the cap discs (centre fan + ring)
     const TR: number[] = [], TN: number[] = [];
     for (let i = 0; i + 1 < this.n; i++)
@@ -209,8 +211,40 @@ export class PeelSim {
     this.clQ.fill(0);
     for (let c = 3; c < this.clQ.length; c += 4) this.clQ[c] = 1;
     this.w.fill(0);
+    this.dead.fill(0);
     this.pinAll();
     this.Q.set(this.P);
+  }
+
+  /** The particles of the strip nodes [a, b), with the top cap if a is 0 and the bottom cap if b is the end. */
+  particlesOf(a: number, b: number): number[] {
+    const out: number[] = [];
+    for (let k = a * ROWS; k < b * ROWS; k++) out.push(k);
+    if (a === 0) for (let q = 0; q < CAP_N; q++) out.push(this.cap[0] + q);
+    if (b >= this.nEnd) for (let q = 0; q < CAP_N; q++) out.push(this.cap[1] + q);
+    return out;
+  }
+
+  /**
+   * Take the loose piece [a, b) out of the simulation for good (it has gone: faded away, or left the picture). Its
+   * particles are frozen and moved far out of sight, where nothing collides with them, and never pinned back.
+   */
+  retire(a: number, b: number): void {
+    for (const k of this.particlesOf(a, b)) {
+      const j = k * 3;
+      this.dead[k] = 1;
+      this.w[k] = 0;
+      if (k === this.grabbed) this.grabbed = -1;
+      this.P[j + 1] += 500;
+      this.Q[j] = this.P[j];
+      this.Q[j + 1] = this.P[j + 1];
+      this.Q[j + 2] = this.P[j + 2];
+    }
+  }
+
+  /** Has the piece starting at node a gone (retire)? */
+  isRetired(a: number): boolean {
+    return this.dead[a * ROWS] === 1;
   }
 
   get done(): boolean {
@@ -457,7 +491,7 @@ export class PeelSim {
   }
   private pinAll(): void {
     for (let k = 0; k < this.np; k++) {
-      if (this.w[k] !== 0 || k === this.grabbed) continue;
+      if (this.w[k] !== 0 || k === this.grabbed || this.dead[k]) continue;
       const j = k * 3;
       this.toWorld(this.rest[j], this.rest[j + 1], this.rest[j + 2], this.P, j);
       this.Q[j] = this.P[j];

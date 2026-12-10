@@ -1,13 +1,14 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { loadFruitTextures, pithMaterial, rindMaterial, segmentMaterial } from "./materials";
+import { loadFruitTextures, pithMaterial, rindDepthMaterial, rindMaterial, segmentMaterial } from "./materials";
 import { AutoPeeler } from "./auto";
 import { FruitShape, PEEL_ROWS, PeelSim } from "./peel";
 import { PeelMesh } from "./peelMesh";
 
-/* Play: tap the mandarin and it peels itself in one continuous spiral. An unseen hand lifts the stem cap and walks
-   off to the left; the fruit turns to unroll the strip, and once the rind is off the peel is dragged out of the
-   picture and disappears. Rewrap starts again. */
+/* Play: the mandarin turns slowly; tap it and it peels itself in one continuous spiral. An unseen hand lifts the
+   stem cap and walks off to the left while the fruit turns to unroll the strip. Swipe across the strip to cut it:
+   the piece that comes free drops onto the table and fades away, and the hand takes the new loose end and goes on.
+   Whatever is left once the rind is off is dragged out of the picture and disappears. Rewrap starts again. */
 
 const ASSETS = new URL("../assets/", location.href).href;
 const S = 10; // model is in metres; scene units = decimetres (same as the portfolio)
@@ -96,6 +97,8 @@ async function init() {
   sim.snapLimit = Infinity; // the auto peel comes off in one piece
   sim.reset();
   peelMesh = new PeelMesh(sim, rindMaterial(tex), shape.rFlesh(Math.PI / 2));
+  peelMesh.mesh.customDepthMaterial = rindDepthMaterial(); // a fading piece's shadow fades with it
+  freeT = new Float32Array(sim.n).fill(-1);
   scene.add(peelMesh.mesh);
 
   const ground = new THREE.Mesh(new THREE.PlaneGeometry(14, 14), new THREE.ShadowMaterial({ opacity: 0.42 }));
@@ -111,7 +114,11 @@ async function init() {
   // review hooks: #auto starts the peel, #ff=N fast-forwards N frames, #freeze stops after that
   if (hashFlag("auto")) startAuto();
   const t0 = performance.now(), nff = hashNum("ff", 0);
-  for (let i = 0; i < nff; i++) tick(1 / 60);
+  const cutAt = (location.hash.match(/[#&]cutat=([0-9,]+)/)?.[1] ?? "").split(",").filter(Boolean).map(Number);
+  for (let i = 0; i < nff; i++) {
+    if (cutAt.includes(i)) reviewSwipe();
+    tick(1 / 60);
+  }
   if (hashFlag("bench") && nff) benchMs = (performance.now() - t0) / nff;
   syncFruit();
   peelMesh.update();
@@ -160,6 +167,9 @@ function contactShadow(R: number): THREE.Mesh {
 
 /* ---------- the auto peel ---------- */
 const v3 = new THREE.Vector3();
+const FADE_DELAY = 1.4, FADE_TIME = 0.8; // a piece cut free falls, lies on the table a moment, then fades (seconds)
+let freeT: Float32Array; // per node: seconds since its piece came free (-1: held, or still hanging from the fruit)
+let cuts = 0;
 
 function startAuto() {
   if (!sim || mode !== "intact") return;
@@ -170,15 +180,54 @@ function startAuto() {
   document.body.classList.add("peeling");
 }
 
-/** Is every bit of the peel out of the picture (with a margin for its shadow)? */
-function peelOffscreen(): boolean {
-  const P = sim.P, nodes = sim.nEnd * PEEL_ROWS;
-  for (let k = 0; k < sim.np; k++) {
-    if (k >= nodes && k < sim.cap[0]) continue; // spare nodes past the end of the strip
+const nodeOf = (k: number) => Math.max(0, Math.min(sim.partNode[k], sim.nEnd - 1));
+
+/** Is all of the piece [a, b) out of the picture (with a margin for its shadow)? */
+function offscreen(a: number, b: number): boolean {
+  const P = sim.P;
+  for (const k of sim.particlesOf(a, b)) {
     v3.set(P[k * 3], P[k * 3 + 1], P[k * 3 + 2]).project(camera);
     if (Math.abs(v3.x) < 1.2 && Math.abs(v3.y) < 1.2) return false;
   }
   return true;
+}
+
+/**
+ * The loose pieces: one that is held or still hangs from the fruit stays; one that came free fades out after a
+ * moment, and is taken out once faded or out of the picture (as is the held one, once the rind is off and the hand
+ * has dragged it away). Returns how many pieces are left.
+ */
+function updatePieces(dt: number): number {
+  let left = 0, dirty = false;
+  const g = sim.grabbed, gNode = g >= 0 ? nodeOf(g) : -1, fade = peelMesh.fade;
+  const setFade = (a: number, b: number, v: number) => {
+    if (fade[a] === v) return;
+    fade.fill(v, a, b);
+    dirty = true;
+  };
+  for (const { a, b } of sim.pieces()) {
+    if (sim.isRetired(a)) continue;
+    const held = gNode >= a && gNode < b, hangs = !sim.done && b === sim.front && !sim.cut[sim.front];
+    if (held || hangs) {
+      freeT.fill(-1, a, b);
+      setFade(a, b, 1);
+      if (sim.done && offscreen(a, b)) sim.retire(a, b);
+      else left++;
+      continue;
+    }
+    const t = freeT[a] < 0 ? 0 : freeT[a] + dt;
+    freeT.fill(t, a, b);
+    const f = 1 - THREE.MathUtils.smoothstep(t, FADE_DELAY, FADE_DELAY + FADE_TIME);
+    if (f <= 0 || offscreen(a, b)) {
+      sim.retire(a, b);
+      setFade(a, b, 0);
+    } else {
+      setFade(a, b, Math.round(f * 64) / 64);
+      left++;
+    }
+  }
+  if (dirty) peelMesh.fadeDirty = true;
+  return left;
 }
 
 function tick(dt: number) {
@@ -189,8 +238,7 @@ function tick(dt: number) {
   if (mode === "gone") return; // the peel is gone: nothing left to simulate
   sim.step(dt);
   sim.snaps.length = 0;
-  if (mode === "peeling" && sim.done && peelOffscreen()) {
-    // out of the picture: despawn
+  if (mode === "peeling" && updatePieces(dt) === 0 && sim.done) {
     mode = "gone";
     peeler.active = false;
     sim.grabbed = -1;
@@ -204,7 +252,112 @@ function syncFruit() {
   fruit.position.y = sim.lift;
 }
 
-canvas.addEventListener("click", startAuto);
+/* ---------- slicing ---------- */
+type Pt = { x: number; y: number; t: number };
+const trail: Pt[] = [];
+let last: Pt | null = null;
+const SLASH_SPEED = 350; // px/s: slower than this is a drag, not a cut
+
+/** Screen position (CSS px) of the middle of strip node i. */
+function nodeScreen(i: number, out: { x: number; y: number }) {
+  const j = (i * PEEL_ROWS + (PEEL_ROWS >> 1)) * 3, r = canvas.getBoundingClientRect();
+  v3.set(sim.P[j], sim.P[j + 1], sim.P[j + 2]).project(camera);
+  out.x = ((v3.x + 1) / 2) * r.width;
+  out.y = ((1 - v3.y) / 2) * r.height;
+  return v3.z < 1;
+}
+/** Do segments p0-p1 and q0-q1 cross? Returns the parameter along q, or -1. */
+function cross2(p0: Pt, p1: Pt, q0: { x: number; y: number }, q1: { x: number; y: number }): number {
+  const rx = p1.x - p0.x, ry = p1.y - p0.y, sx = q1.x - q0.x, sy = q1.y - q0.y, den = rx * sy - ry * sx;
+  if (Math.abs(den) < 1e-9) return -1;
+  const ox = q0.x - p0.x, oy = q0.y - p0.y, t = (ox * sy - oy * sx) / den, u = (ox * ry - oy * rx) / den;
+  return t >= 0 && t <= 1 && u >= 0 && u <= 1 ? u : -1;
+}
+/** Cut the strip where the swipe p0-p1 crosses it (one cut per swipe segment). */
+function slice(p0: Pt, p1: Pt) {
+  const q0 = { x: 0, y: 0 }, q1 = { x: 0, y: 0 };
+  const end = Math.min(sim.front + (sim.done ? 0 : 1), sim.nEnd); // up to where the strip meets the fruit
+  for (let c = 1; c < end; c++) {
+    if (sim.cut[c] || sim.isRetired(sim.segA[c - 1])) continue;
+    if (!nodeScreen(c - 1, q0) || !nodeScreen(c, q1) || cross2(p0, p1, q0, q1) < 0) continue;
+    // close to where the strip leaves the fruit, cut right there; else as near the swipe as the piece sizes allow
+    const hangs = !sim.done && !sim.cut[sim.front] && sim.segA[c - 1] === sim.segA[sim.front - 1];
+    const at = hangs && c > sim.front - 6 ? [sim.front] : [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5].map((d) => c + d);
+    if (at.some((k) => sim.snap(k))) {
+      cuts++;
+      peeler.afterCut(sim);
+      return;
+    }
+  }
+}
+
+/** Review (#cutat=F1,F2,..): a quick swipe across the middle of the strip between the hand and the fruit. */
+function reviewSwipe() {
+  const g = sim.grabbed, lo = g >= 0 ? nodeOf(g) : 0, hi = sim.done ? sim.nEnd : sim.front, i = Math.floor((lo + hi) / 2);
+  const q0 = { x: 0, y: 0 }, q1 = { x: 0, y: 0 };
+  nodeScreen(Math.max(0, i - 1), q0);
+  nodeScreen(i, q1);
+  const dx = q1.x - q0.x, dy = q1.y - q0.y, l = Math.hypot(dx, dy) || 1, mx = (q0.x + q1.x) / 2, my = (q0.y + q1.y) / 2;
+  const now = performance.now(), a = { x: mx + (dy / l) * 60, y: my - (dx / l) * 60, t: now }, b = { x: mx - (dy / l) * 60, y: my + (dx / l) * 60, t: now };
+  slice(a, b);
+}
+
+const slashCanvas = document.createElement("canvas");
+slashCanvas.style.cssText = "position:fixed;inset:0;width:100%;height:100%;z-index:2;pointer-events:none";
+canvas.after(slashCanvas);
+const sctx = slashCanvas.getContext("2d")!;
+function drawTrail() {
+  const dpr = Math.min(window.devicePixelRatio, 2), w = Math.round(innerWidth * dpr), h = Math.round(innerHeight * dpr);
+  if (slashCanvas.width !== w || slashCanvas.height !== h) {
+    slashCanvas.width = w;
+    slashCanvas.height = h;
+  }
+  sctx.setTransform(1, 0, 0, 1, 0, 0);
+  sctx.clearRect(0, 0, w, h);
+  const now = performance.now(), life = 160;
+  while (trail.length && now - trail[0].t > life) trail.shift();
+  sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  sctx.lineCap = "round";
+  for (let i = 1; i < trail.length; i++) {
+    const a = 1 - (now - trail[i].t) / life;
+    sctx.strokeStyle = `rgba(255, 246, 232, ${0.75 * a})`;
+    sctx.lineWidth = 1 + 5 * a;
+    sctx.beginPath();
+    sctx.moveTo(trail[i - 1].x, trail[i - 1].y);
+    sctx.lineTo(trail[i].x, trail[i].y);
+    sctx.stroke();
+  }
+}
+
+function pointAt(e: PointerEvent): Pt {
+  const r = canvas.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top, t: performance.now() };
+}
+canvas.addEventListener("pointerdown", (e) => {
+  if (!sim) return;
+  try {
+    canvas.setPointerCapture(e.pointerId);
+  } catch {
+    /* some mobile browsers refuse; the swipe still works while the finger stays on the canvas */
+  }
+  startAuto();
+  last = pointAt(e);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!sim || !last) return;
+  const p = pointAt(e), d = Math.hypot(p.x - last.x, p.y - last.y);
+  if (d < 2) return;
+  const fast = d / Math.max(p.t - last.t, 1) * 1000 > SLASH_SPEED;
+  if (fast) {
+    if (trail.length === 0 || p.t - trail[trail.length - 1].t > 80) trail.push(last);
+    trail.push(p);
+    if (mode === "peeling") slice(last, p);
+  }
+  last = p;
+});
+const lift = () => (last = null);
+canvas.addEventListener("pointerup", lift);
+canvas.addEventListener("pointercancel", lift);
 
 ui.reset.addEventListener("click", () => {
   peeler.reset();
@@ -212,7 +365,11 @@ ui.reset.addEventListener("click", () => {
   sim.lift = liftRest;
   sim.angle = 0;
   sim.reset();
+  freeT.fill(-1);
+  peelMesh.fade.fill(1);
+  peelMesh.fadeDirty = true;
   peelMesh.mesh.visible = true;
+  cuts = 0;
   mode = "intact";
   document.body.classList.remove("peeling", "peeled");
 });
@@ -245,7 +402,9 @@ function loop() {
   }
   syncFruit();
   peelMesh.update();
-  ui.hint.textContent = mode === "intact" ? "Tap the mandarin to peel it" : "";
+  drawTrail();
+  ui.hint.textContent =
+    mode === "intact" ? "Tap the mandarin to peel it" : mode === "peeling" && cuts === 0 ? "Swipe across the peel to cut it" : "";
   if (benchMs) ui.hint.textContent = `sim ${benchMs.toFixed(2)} ms / frame · ${sim.np} particles`;
   renderer.render(scene, camera);
   requestAnimationFrame(loop);

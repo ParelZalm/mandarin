@@ -99,6 +99,10 @@ export class PeelMesh {
   private readonly colLen: number; // indices per strip column
   private topoVersion = -1;
   private cutSig = "";
+  /** Per strip node: 1 solid .. 0 gone (the caps follow the first / last node). Set fadeDirty after changing it. */
+  readonly fade: Float32Array;
+  fadeDirty = true;
+  private readonly aFade: THREE.BufferAttribute;
 
   constructor(private readonly sim: PeelSim, material: THREE.Material, private readonly fruitR: number) {
     this.L = (sim.n - 1) * SUB + 1;
@@ -113,6 +117,7 @@ export class PeelMesh {
     this.nrm = new Float32Array(nv * 3);
     this.jag = [new Float32Array(this.L), new Float32Array(this.L)];
     this.colU = new Float32Array(this.L);
+    this.fade = new Float32Array(sim.n).fill(1);
     this.uniforms = (material.userData as { peel?: PeelMesh["uniforms"] }).peel;
 
     // orientation, from the rest particles (fruit space, centred, in fruit radii)
@@ -206,6 +211,8 @@ export class PeelMesh {
     geo.setAttribute("aRest", this.aRest);
     geo.setAttribute("aInfo", new THREE.BufferAttribute(aInfo, 2));
     geo.setAttribute("aEdge", this.aEdge);
+    this.aFade = new THREE.BufferAttribute(new Float32Array(nv).fill(1), 1);
+    geo.setAttribute("aFade", this.aFade);
     this.index = new THREE.BufferAttribute(this.pristine.slice(), 1);
     geo.setIndex(this.index);
     this.mesh = new THREE.Mesh(geo, material);
@@ -350,11 +357,31 @@ export class PeelMesh {
       this.uniforms.uFrontU.value = s.done ? 1e6 : s.nodeU[s.front];
       this.uniforms.uStarted.value = s.front > 0 ? 1 : 0;
     }
+    if (this.fadeDirty) this.refreshFade();
     this.build(this.sim.P, this.sim.p.thick);
     this.attachedNormals();
     const g = this.mesh.geometry;
     g.attributes.position.needsUpdate = true;
     g.attributes.normal.needsUpdate = true;
+  }
+
+  private refreshFade(): void {
+    this.fadeDirty = false;
+    const a = this.aFade.array as Float32Array, f = this.fade, n = this.sim.nEnd;
+    for (let j = 0, L = this.cols(); j < L; j++) {
+      const v = f[Math.min(Math.floor(j / SUB), n - 1)];
+      for (let k = 0; k < K; k++) {
+        a[this.vOuter(j, k)] = v;
+        a[this.vInner(j, k)] = v;
+      }
+      for (let e = 0; e < 2; e++) for (let side = 0; side < 2; side++) a[this.vWall(e, j, side)] = v;
+    }
+    for (let c = 0; c < 2; c++) {
+      const v = f[c === 0 ? 0 : n - 1];
+      for (let f2 = 0; f2 < 2; f2++) for (let q = 0; q < CAP_N; q++) a[this.vCap(c, f2, q)] = v;
+      for (let m = 0; m <= CAP_M; m++) for (let side = 0; side < 2; side++) a[this.vCapWall(c, m, side)] = v;
+    }
+    this.aFade.needsUpdate = true;
   }
 
   /**
