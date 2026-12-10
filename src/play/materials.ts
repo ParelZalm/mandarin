@@ -99,13 +99,25 @@ export function pithMaterial(tex: FruitTextures, translucent: boolean): THREE.Me
 export function rindMaterial(tex: FruitTextures): THREE.MeshMatcapMaterial {
   const m = new THREE.MeshMatcapMaterial({ matcap: tex.matcap, color: new THREE.Color(tex.gain, tex.gain, tex.gain), side: THREE.DoubleSide });
   m.toneMapped = false;
+  const peel = { uFrontU: { value: 0 }, uStarted: { value: 0 } }; // set by PeelMesh: spiral position of the peel front
+  m.userData.peel = peel;
+  if (/[#&]dbg/.test(location.hash)) m.defines = { PEEL_DEBUG: 1 }; // review: outer red, inner green, edges blue
   m.onBeforeCompile = (sh) => {
     sh.uniforms.uSpec = { value: tex.spec };
+    Object.assign(sh.uniforms, peel);
     sh.vertexShader = sh.vertexShader
-      .replace("#include <common>", "#include <common>\nattribute vec3 aRest;\nattribute vec2 aInfo;\nvarying vec3 vRest;\nvarying vec2 vInfo;")
-      .replace("#include <begin_vertex>", "#include <begin_vertex>\nvRest = aRest;\nvInfo = aInfo;");
+      .replace(
+        "#include <common>",
+        "#include <common>\nattribute vec3 aRest;\nattribute vec2 aInfo;\nattribute vec3 aEdge;\nuniform float uFrontU;\nuniform float uStarted;\nvarying vec3 vRest;\nvarying vec2 vInfo;\nvarying vec4 vEdge;",
+      )
+      // vEdge: distance to the upper / lower edge, and whether that edge has been torn open (the strip above has
+      // come off, or this part of the strip itself has)
+      .replace(
+        "#include <begin_vertex>",
+        "#include <begin_vertex>\nvRest = aRest;\nvInfo = aInfo;\nvEdge = vec4(aEdge.xy, uStarted * (1.0 - step(uFrontU + 1.0, aEdge.z)), 1.0 - step(uFrontU, aEdge.z));",
+      );
     sh.fragmentShader = sh.fragmentShader
-      .replace("#include <common>", "#include <common>\nuniform sampler2D uSpec;\nvarying vec3 vRest;\nvarying vec2 vInfo;\nfloat gH;\nfloat gGloss;\n" + GLSL_NOISE)
+      .replace("#include <common>", "#include <common>\nuniform sampler2D uSpec;\nvarying vec3 vRest;\nvarying vec2 vInfo;\nvarying vec4 vEdge;\nfloat gH;\nfloat gGloss;\n" + GLSL_NOISE)
       .replace("#include <color_fragment>", /* glsl */ `#include <color_fragment>
         {
           vec3 p = vRest;
@@ -137,11 +149,27 @@ export function rindMaterial(tex: FruitTextures): THREE.MeshMatcapMaterial {
           if (side < 0.5)      { col = orange; h = -pore * 0.85 + mott * 0.2; gl = mix(0.36, 0.1, pore) * (1.0 - calyx); }
           else if (side < 1.5) { col = pith; h = fib * 0.12 + net * 0.2; gl = 0.015; }
           else {
+            // an edge that has not been torn yet is buried under the neighbouring strip: never let it show
+            if ((vEdge.x < vEdge.y ? vEdge.z : vEdge.w) < 0.5) discard;
             float t = vInfo.y;
             col = mix(orange * 1.05, pith * 1.02, smoothstep(0.12, 0.3, t));
             h = 0.0; gl = 0.04;
           }
+          if (side < 0.5) {
+            // torn edges: the orange skin breaks a little short of the white albedo, in a ragged, fibrous line
+            float n1 = noise3(p * 140.0), n2 = noise3(p * 420.0);
+            float wr = 0.0016 + 0.0034 * n1 + 0.0012 * n2;                // rim width, world units
+            vec2 fw = max(fwidth(vEdge.xy), vec2(1e-5));
+            float rim = max(vEdge.z * (1.0 - smoothstep(wr - fw.x, wr + fw.x, vEdge.x)),
+                            vEdge.w * (1.0 - smoothstep(wr - fw.y, wr + fw.y, vEdge.y)));
+            rim = smoothstep(0.35, 0.65, rim);                              // torn flags switch on between columns
+            col = mix(col, pith * 1.12 + vec3(0.04, 0.035, 0.02), rim);
+            h = mix(h, fib * 0.3 - 0.4, rim); gl = mix(gl, 0.02, rim);
+          }
           gH = h; gGloss = gl;
+          #ifdef PEEL_DEBUG
+          col = side < 0.5 ? vec3(0.6, 0.1, 0.05) : side < 1.5 ? vec3(0.05, 0.5, 0.1) : vec3(0.1, 0.2, 0.9);
+          #endif
           diffuseColor.rgb *= col;                                        // diffuse = matcap gain
         }`)
       .replace("#include <normal_fragment_maps>", /* glsl */ `#include <normal_fragment_maps>

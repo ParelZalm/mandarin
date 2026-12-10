@@ -88,7 +88,7 @@ async function init() {
   groundY = box.min.y;
   const shape = measureShape(meshes, (box.min.y + box.max.y) / 2);
 
-  sim = new PeelSim(shape, { turns: 6, spacing: 0.03, thick: 0.02, gap: 0.004, gravity: hashNum("g", 30) });
+  sim = new PeelSim(shape, { turns: 6, spacing: 0.04, thick: 0.02, gap: 0.004, gravity: hashNum("g", 30) });
   liftRest = sim.p.gap + sim.p.thick; // the rind lifts the fruit off the ground by its thickness
   sim.lift = liftRest;
   sim.groundY = groundY;
@@ -169,10 +169,10 @@ function startAuto() {
 }
 
 /** Spin the fruit towards a target angle (critically damped spring with a speed limit). */
-function spinTowards(target: number, k: number, dt: number) {
+function spinTowards(target: number, k: number, dt: number, vmax = 6) {
   const c = 2 * Math.sqrt(k);
   angVel += (k * wrap(target - sim.angle) - c * angVel) * dt;
-  angVel = Math.max(-6, Math.min(6, angVel));
+  angVel = Math.max(-vmax, Math.min(vmax, angVel));
 }
 
 function tick(dt: number) {
@@ -189,9 +189,15 @@ function tick(dt: number) {
   } else if (sim.grabbed >= 0 && !sim.done) {
     // pulling: the fruit turns to face the pull (like unrolling a spool) and the strip tears off when lifted far enough
     const az = sim.pullAzimuth();
-    if (!Number.isNaN(az)) spinTowards(sim.nodePhi(sim.front) - az, 18, dt);
-    for (let guard = 0; guard < 4 && (sim.frontStrain() > 0.06 || sim.frontLift() > 1.25); guard++) sim.detachNext(0.2);
-  } else angVel *= Math.exp(-3 * dt);
+    if (!Number.isNaN(az)) spinTowards(sim.nodePhi(sim.front) - az, 8, dt, 4);
+    // the tear follows the hand: pulling down the fruit makes it dive (wider strip), pulling up makes it climb
+    const slope = sim.pullSlope();
+    sim.steer = Number.isNaN(slope) ? 0 : Math.max(-1, Math.min(1, slope * 1.8));
+    for (let guard = 0; guard < 3 && (sim.frontStrain() > 0.05 || sim.frontLift() > 1.1); guard++) sim.detachNext(0.1);
+  } else {
+    sim.steer = 0;
+    angVel *= Math.exp(-3 * dt);
+  }
   sim.angle += angVel * dt;
 
   if (sim.done && mode !== "done") {
