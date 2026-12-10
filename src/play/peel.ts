@@ -8,8 +8,10 @@
  * at the bottom. A cap is bounded by the first turn's tear line, so it is slightly snail-shaped and the strip starts
  * at a good width instead of a point.
  *
- * Mandarin rind is stiff and leathery: every particle is braced to all particles within a few nodes (so the strip
- * keeps the fruit's curvature and only bends gradually), and relative motion is damped hard (no jiggle).
+ * Mandarin rind is a waxy, semi-rigid shell. It is simulated with shape matching: the strip is covered by
+ * overlapping clusters of a few nodes each, and every step each cluster is moved to the best rigid placement of its
+ * rest shape (the shape it had on the fruit). Overlaps let the strip bend a little; nothing can wiggle, because
+ * non-rigid motion inside a cluster is damped away, and once the peel is still it sleeps.
  *
  * The tear is not a fixed cut. The line between this turn and the next is an offset curve tear(b) (b = spiral
  * parameter of the line, in turns); it starts with a natural wander and is rewritten as the peel comes off: pulling
@@ -39,7 +41,10 @@ const TAU = Math.PI * 2;
 export const CAP_M = 16; // segments per cap ring; each ring has CAP_M + 1 particles (both ends of the step)
 const CAP_N = 3 + 2 * CAP_M; // centre + two rings
 const CAP_FRAC = 0.45; // cap radius at the start of the strip, as a fraction of the band height
-const BRACE = 5; // every particle is braced to particles up to this many nodes away (all of them for the nearest two)
+const CL_W = 6; // nodes per shape-matching cluster
+const CL_S = 3; // stride between clusters (they overlap by CL_W - CL_S nodes)
+const PIN_W = 4; // weight of the attached row at the peel front when a cluster finds its placement
+const GRAB_W = 40; // ...and of the particle held by the hand (the hand wins)
 const TEAR_RES = 240; // tear-line samples per turn
 const TEAR_MAX = 0.75; // max drift of the tear line from the plain spiral, as a fraction of the band height
 
@@ -75,11 +80,16 @@ export class PeelSim {
   tearVersion = 0; // bumps whenever the tear line changes (the mesh re-reads its rest geometry then)
   readonly grabTarget = { x: 0, y: 0, z: 0 };
 
-  private readonly cons: Int32Array;
-  private readonly consL: Float32Array;
-  private readonly consK: Float32Array;
-  private readonly adjStart: Int32Array; // constraints touching each particle (CSR)
-  private readonly adj: Int32Array;
+  private readonly clStart: Int32Array; // shape-matching clusters (CSR over particle indices)
+  private readonly clIdx: Int32Array;
+  private readonly clQ: Float64Array; // per cluster: last rotation (quaternion x, y, z, w), to warm-start the next fit
+  private readonly acc: Float32Array; // scratch: summed corrections
+  private readonly cnt: Float32Array;
+  private sleeping = false;
+  private calm = 0; // frames in a row with almost no motion
+  private readonly P0: Float32Array; // scratch: positions at the start of the frame
+  private sleepAngle = 0;
+  private sleepLift = 0;
   private readonly delta: number; // band height per turn (radians of polar angle)
   private readonly tear: Float32Array; // tear-line offset (radians) sampled along b in [0, turns + 1]
   private tearPrev = 0; // offset written at the last detached node
@@ -88,7 +98,6 @@ export class PeelSim {
   private seed = 7;
   private readonly hashHead = new Int32Array(8192);
   private readonly hashNext: Int32Array;
-  private readonly V: Float32Array; // scratch: velocities
 
   constructor(readonly shape: FruitShape, readonly p: PeelParams) {
     const T = p.turns;
@@ -124,56 +133,31 @@ export class PeelSim {
     this.seedTear();
     for (let k = 0; k < this.np; k++) this.placeRest(k);
 
-    // constraints: braces between every pair of particles within BRACE nodes (stiff, shape-keeping), the caps as
-    // stiff discs, and the joints between the caps and the strip ends
-    const C: number[] = [], K: number[] = [];
-    const pair = (a: number, b: number, k: number) => {
-      C.push(a, b);
-      K.push(k);
+    // shape-matching clusters: overlapping runs of CL_W nodes (all rows); each cap with the first / last few nodes
+    const clusters: number[][] = [];
+    const nodes = (a: number, b: number) => {
+      const out: number[] = [];
+      for (let i = Math.max(0, a); i < Math.min(this.n, b); i++) for (let r = 0; r < ROWS; r++) out.push(i * ROWS + r);
+      return out;
     };
-    for (let i = 0; i < this.n; i++)
-      for (let d = 0; d <= BRACE && i + d < this.n; d++)
-        for (let a = 0; a < ROWS; a++)
-          for (let b = 0; b < ROWS; b++) {
-            if (d === 0 && b <= a) continue;
-            if (d > 2 && (a % 2 || b % 2)) continue; // long braces: every other row is enough
-            pair(i * ROWS + a, (i + d) * ROWS + b, [1, 1, 0.95, 0.85, 0.75, 0.65][d]);
-          }
+    for (let s0 = 0; ; s0 += CL_S) {
+      clusters.push(nodes(s0, s0 + CL_W));
+      if (s0 + CL_W >= this.n) break;
+    }
     for (let c = 0; c < 2; c++) {
-      const c0 = this.cap[c], end = c === 0 ? 0 : this.n - 1, next = c === 0 ? 1 : this.n - 2;
-      for (let a = 0; a < CAP_N; a++) for (let b = a + 1; b < CAP_N; b++) pair(c0 + a, c0 + b, 0.9);
-      const rim = c0 + CAP_M + 2, rimEnd = rim + CAP_M, in0 = c0 + 1, inEnd = c0 + 1 + CAP_M;
-      // the step in the rim is the strip's first cross-section (top: rim0 = upper edge; bottom: rim0 = lower edge)
-      const r0row = c === 0 ? 0 : ROWS - 1, rMrow = ROWS - 1 - r0row;
-      pair(rim, end * ROWS + r0row, 1);
-      pair(rimEnd, end * ROWS + rMrow, 1);
-      for (let a = 0; a < ROWS; a++) {
-        pair(in0, end * ROWS + a, 0.9);
-        pair(inEnd, end * ROWS + a, 0.9);
-        pair(rim, next * ROWS + a, 0.8);
-        pair(rimEnd, next * ROWS + a, 0.8);
-        pair(c0, end * ROWS + a, 0.8);
-      }
+      const caps = Array.from({ length: CAP_N }, (_, q) => this.cap[c] + q);
+      clusters.push(caps.concat(c === 0 ? nodes(0, CL_W - 2) : nodes(this.n - CL_W + 2, this.n)));
     }
-    this.cons = Int32Array.from(C);
-    this.consK = Float32Array.from(K);
-    this.consL = new Float32Array(K.length);
-    for (let c = 0; c < K.length; c++) this.restLength(c);
-    // adjacency, to refresh rest lengths when the tear line moves
-    const cnt = new Int32Array(this.np + 1);
-    for (const k of C) cnt[k + 1]++;
-    for (let k = 0; k < this.np; k++) cnt[k + 1] += cnt[k];
-    this.adjStart = cnt.slice();
-    this.adj = new Int32Array(C.length);
-    const fill = cnt.slice();
-    for (let c = 0; c < K.length; c++) {
-      this.adj[fill[this.cons[2 * c]]++] = c;
-      this.adj[fill[this.cons[2 * c + 1]]++] = c;
-    }
+    this.clStart = new Int32Array(clusters.length + 1);
+    clusters.forEach((cl, i) => (this.clStart[i + 1] = this.clStart[i] + cl.length));
+    this.clIdx = Int32Array.from(clusters.flat());
+    this.clQ = new Float64Array(clusters.length * 4);
+    this.acc = new Float32Array(this.np * 3);
+    this.P0 = new Float32Array(this.np * 3);
+    this.cnt = new Float32Array(this.np);
 
     this.P = new Float32Array(this.np * 3);
     this.Q = new Float32Array(this.np * 3);
-    this.V = new Float32Array(this.np * 3);
     this.w = new Float32Array(this.np);
     this.hashNext = new Int32Array(this.np);
     this.reset(false);
@@ -185,8 +169,10 @@ export class PeelSim {
       this.rand = mulberry(++this.seed);
       this.seedTear();
       for (let k = 0; k < this.np; k++) this.placeRest(k);
-      for (let c = 0; c < this.consK.length; c++) this.restLength(c);
     }
+    this.sleeping = false;
+    this.calm = 0;
+    for (let c = 0; c < this.clQ.length; c += 4) this.clQ.set([0, 0, 0, 1], c);
     this.front = 0;
     this.grabbed = -1;
     this.steer = 0;
@@ -276,10 +262,6 @@ export class PeelSim {
     this.restN[j + 1] = dy;
     this.restN[j + 2] = dz;
   }
-  private restLength(c: number): void {
-    const a = this.cons[2 * c] * 3, b = this.cons[2 * c + 1] * 3, R = this.rest;
-    this.consL[c] = Math.hypot(R[b] - R[a], R[b + 1] - R[a + 1], R[b + 2] - R[a + 2]);
-  }
   /** First node at or after spiral position u. */
   nodeAt(u: number): number {
     let lo = 0, hi = this.n - 1;
@@ -357,10 +339,11 @@ export class PeelSim {
       for (let j = i; j < this.n && this.nodeU[j] <= u + 0.17; j++) for (let a = 1; a < ROWS; a++) touched.push(j * ROWS + a);
       for (let j = this.nodeAt(b0 - 0.02); j < this.n && this.nodeU[j] <= b1 + 0.17; j++) for (let a = 0; a < ROWS - 1; a++) touched.push(j * ROWS + a);
       for (const k of touched) this.placeRest(k);
-      for (const k of touched) for (let e = this.adjStart[k]; e < this.adjStart[k + 1]; e++) this.restLength(this.adj[e]);
       this.tearVersion++;
       this.pinAll();
     }
+    this.sleeping = false;
+    this.calm = 0;
     const c = Math.cos(this.angle), s = Math.sin(this.angle);
     const parts: number[] = Array.from({ length: ROWS }, (_, a) => i * ROWS + a);
     if (i === 0) for (let q = 0; q < CAP_N; q++) parts.push(this.cap[0] + q);
@@ -434,36 +417,23 @@ export class PeelSim {
   }
 
   // ---- simulation ----
-  step(dt: number, substeps = 8, iterations = 3): void {
-    this.pinAll();
-    const sdt = dt / substeps, g = this.p.gravity * sdt * sdt, damp = Math.exp(-3.6 * sdt);
-    const P = this.P, Q = this.Q, w = this.w, V = this.V;
+  step(dt: number, substeps = 6, iterations = 2): void {
     const gi = this.grabbed;
+    if (this.sleeping) {
+      // a still peel stays perfectly still until something touches it
+      if (gi < 0 && Math.abs(this.angle - this.sleepAngle) < 1e-6 && Math.abs(this.lift - this.sleepLift) < 1e-6) return;
+      this.sleeping = false;
+      this.calm = 0;
+    }
+    this.pinAll();
+    const sdt = dt / substeps, g = this.p.gravity * sdt * sdt, damp = Math.exp(-2 * sdt);
+    this.P0.set(this.P);
+    const P = this.P, Q = this.Q, w = this.w;
     for (let s = 0; s < substeps; s++) {
-      // velocities, with the wobble taken out: each particle moves a good part of the way towards the average
-      // motion of its neighbours along the strip (rigid motion passes, relative jiggle dies)
-      for (let k = 0; k < this.np; k++) {
-        const j = k * 3;
-        V[j] = P[j] - Q[j];
-        V[j + 1] = P[j + 1] - Q[j + 1];
-        V[j + 2] = P[j + 2] - Q[j + 2];
-      }
       for (let k = 0; k < this.np; k++) {
         if (w[k] === 0 || k === gi) continue;
         const j = k * 3;
-        let ax = V[j], ay = V[j + 1], az = V[j + 2], cnt = 1;
-        if (k < this.cap[0]) {
-          for (const o of [-ROWS, ROWS, -2 * ROWS, 2 * ROWS]) {
-            const m = k + o;
-            if (m < 0 || m >= this.cap[0] || w[m] === 0) continue;
-            ax += V[m * 3];
-            ay += V[m * 3 + 1];
-            az += V[m * 3 + 2];
-            cnt++;
-          }
-        }
-        const mix = 0.35;
-        const vx = (V[j] + (ax / cnt - V[j]) * mix) * damp, vy = (V[j + 1] + (ay / cnt - V[j + 1]) * mix) * damp, vz = (V[j + 2] + (az / cnt - V[j + 2]) * mix) * damp;
+        const vx = (P[j] - Q[j]) * damp, vy = (P[j + 1] - Q[j + 1]) * damp, vz = (P[j + 2] - Q[j + 2]) * damp;
         Q[j] = P[j];
         Q[j + 1] = P[j + 1];
         Q[j + 2] = P[j + 2];
@@ -475,7 +445,7 @@ export class PeelSim {
         // the grabbed particle follows the pointer (capped per substep so the strip is not torn through itself)
         const j = gi * 3, t = this.grabTarget;
         let dx = t.x - P[j], dy = t.y - P[j + 1], dz = t.z - P[j + 2];
-        const d = Math.hypot(dx, dy, dz), cap = 0.03;
+        const d = Math.hypot(dx, dy, dz), cap = 0.04;
         if (d > cap) {
           dx *= cap / d;
           dy *= cap / d;
@@ -488,28 +458,151 @@ export class PeelSim {
         P[j + 1] += dy;
         P[j + 2] += dz;
       }
-      for (let it = 0; it < iterations; it++) this.solve();
+      for (let it = 0; it < iterations; it++) this.shapeMatch(0.9);
       this.collide();
+    }
+    this.rigidify(0.85);
+    // sleep once nothing has moved noticeably for half a second
+    let vmax = 0;
+    for (let k = 0; k < this.np; k++) {
+      if (w[k] === 0) continue;
+      const j = k * 3;
+      vmax = Math.max(vmax, Math.abs(P[j] - this.P0[j]), Math.abs(P[j + 1] - this.P0[j + 1]), Math.abs(P[j + 2] - this.P0[j + 2]));
+    }
+    this.calm = gi < 0 && vmax / dt < 0.03 ? this.calm + 1 : 0;
+    if (this.calm > 30) {
+      this.sleeping = true;
+      this.sleepAngle = this.angle;
+      this.sleepLift = this.lift;
+      Q.set(P);
     }
   }
 
-  private solve(): void {
-    const P = this.P, w = this.w, C = this.cons, L = this.consL, K = this.consK, gi = this.grabbed;
-    for (let c = 0, nc = K.length; c < nc; c++) {
-      const a = C[2 * c], b = C[2 * c + 1];
-      const wa = a === gi ? 0 : w[a], wb = b === gi ? 0 : w[b], ws = wa + wb;
-      if (ws === 0) continue;
-      const ja = a * 3, jb = b * 3;
-      const dx = P[jb] - P[ja], dy = P[jb + 1] - P[ja + 1], dz = P[jb + 2] - P[ja + 2];
-      const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-      if (d < 1e-9) continue;
-      const f = (K[c] * (d - L[c])) / (d * ws);
-      P[ja] += wa * f * dx;
-      P[ja + 1] += wa * f * dy;
-      P[ja + 2] += wa * f * dz;
-      P[jb] -= wb * f * dx;
-      P[jb + 1] -= wb * f * dy;
-      P[jb + 2] -= wb * f * dz;
+  /**
+   * Shape matching: every cluster that has free particles finds the rotation + translation that best maps its rest
+   * shape onto the current positions (attached and held particles count extra, so the fruit and the hand lead), and
+   * its free particles are pulled towards that rigid placement. Overlapping clusters average.
+   */
+  private shapeMatch(alpha: number): void {
+    const P = this.P, R0 = this.rest, w = this.w, gi = this.grabbed, acc = this.acc, cnt = this.cnt;
+    acc.fill(0);
+    cnt.fill(0);
+    const A = new Float64Array(9), Rm = new Float64Array(9);
+    for (let c = 0; c + 1 < this.clStart.length; c++) {
+      const a = this.clStart[c], b = this.clStart[c + 1];
+      let free = 0;
+      for (let e = a; e < b; e++) if (w[this.clIdx[e]] !== 0 && this.clIdx[e] !== gi) free++;
+      if (free === 0) continue;
+      // weighted centroids (current, rest)
+      let m = 0, cx = 0, cy = 0, cz = 0, rx = 0, ry = 0, rz = 0;
+      for (let e = a; e < b; e++) {
+        const k = this.clIdx[e], j = k * 3, mk = this.matchWeight(k);
+        m += mk;
+        cx += mk * P[j];
+        cy += mk * P[j + 1];
+        cz += mk * P[j + 2];
+        rx += mk * R0[j];
+        ry += mk * R0[j + 1];
+        rz += mk * R0[j + 2];
+      }
+      cx /= m;
+      cy /= m;
+      cz /= m;
+      rx /= m;
+      ry /= m;
+      rz /= m;
+      A.fill(0);
+      for (let e = a; e < b; e++) {
+        const k = this.clIdx[e], j = k * 3, mk = this.matchWeight(k);
+        const px = mk * (P[j] - cx), py = mk * (P[j + 1] - cy), pz = mk * (P[j + 2] - cz);
+        const qx = R0[j] - rx, qy = R0[j + 1] - ry, qz = R0[j + 2] - rz;
+        // A = sum p q^T (row-major)
+        A[0] += px * qx; A[1] += px * qy; A[2] += px * qz;
+        A[3] += py * qx; A[4] += py * qy; A[5] += py * qz;
+        A[6] += pz * qx; A[7] += pz * qy; A[8] += pz * qz;
+      }
+      extractRotation(A, this.clQ, c * 4, Rm);
+      for (let e = a; e < b; e++) {
+        const k = this.clIdx[e];
+        if (w[k] === 0 || k === gi) continue;
+        const j = k * 3, qx = R0[j] - rx, qy = R0[j + 1] - ry, qz = R0[j + 2] - rz;
+        acc[j] += Rm[0] * qx + Rm[1] * qy + Rm[2] * qz + cx - P[j];
+        acc[j + 1] += Rm[3] * qx + Rm[4] * qy + Rm[5] * qz + cy - P[j + 1];
+        acc[j + 2] += Rm[6] * qx + Rm[7] * qy + Rm[8] * qz + cz - P[j + 2];
+        cnt[k]++;
+      }
+    }
+    for (let k = 0; k < this.np; k++) {
+      if (cnt[k] === 0) continue;
+      const j = k * 3, f = alpha / cnt[k];
+      P[j] += acc[j] * f;
+      P[j + 1] += acc[j + 1] * f;
+      P[j + 2] += acc[j + 2] * f;
+    }
+  }
+
+  /**
+   * How much a particle counts when its cluster finds its placement: free 1; held by the hand, or attached at the
+   * peel front (the hinge where the strip leaves the fruit) PIN_W; attached further along 0, so a loose piece can
+   * swing about the front instead of being glued to the rind that is still on.
+   */
+  private matchWeight(k: number): number {
+    if (k === this.grabbed) return GRAB_W;
+    if (this.w[k] !== 0) return 1;
+    return this.partNode[k] === this.front ? PIN_W : 0;
+  }
+
+  /** Take the non-rigid part out of each cluster's motion (keeps its swing and spin, kills wobble). */
+  private rigidify(k: number): void {
+    const P = this.P, Q = this.Q, w = this.w, gi = this.grabbed, acc = this.acc, cnt = this.cnt;
+    acc.fill(0);
+    cnt.fill(0);
+    for (let c = 0; c + 1 < this.clStart.length; c++) {
+      const a = this.clStart[c], b = this.clStart[c + 1];
+      let n = 0, cx = 0, cy = 0, cz = 0, vx = 0, vy = 0, vz = 0;
+      for (let e = a; e < b; e++) {
+        const q = this.clIdx[e];
+        if (w[q] === 0 || q === gi) continue;
+        const j = q * 3;
+        n++;
+        cx += P[j]; cy += P[j + 1]; cz += P[j + 2];
+        vx += P[j] - Q[j]; vy += P[j + 1] - Q[j + 1]; vz += P[j + 2] - Q[j + 2];
+      }
+      if (n < 4) continue;
+      cx /= n; cy /= n; cz /= n; vx /= n; vy /= n; vz /= n;
+      // angular momentum and inertia about the centroid
+      let Lx = 0, Ly = 0, Lz = 0, Ixx = 0, Iyy = 0, Izz = 0, Ixy = 0, Ixz = 0, Iyz = 0;
+      for (let e = a; e < b; e++) {
+        const q = this.clIdx[e];
+        if (w[q] === 0 || q === gi) continue;
+        const j = q * 3, x = P[j] - cx, y = P[j + 1] - cy, z = P[j + 2] - cz;
+        const ux = P[j] - Q[j], uy = P[j + 1] - Q[j + 1], uz = P[j + 2] - Q[j + 2];
+        Lx += y * uz - z * uy; Ly += z * ux - x * uz; Lz += x * uy - y * ux;
+        Ixx += y * y + z * z; Iyy += x * x + z * z; Izz += x * x + y * y;
+        Ixy -= x * y; Ixz -= x * z; Iyz -= y * z;
+      }
+      // omega = I^-1 L
+      const c00 = Iyy * Izz - Iyz * Iyz, c01 = Ixz * Iyz - Ixy * Izz, c02 = Ixy * Iyz - Ixz * Iyy;
+      const det = Ixx * c00 + Ixy * c01 + Ixz * c02;
+      if (Math.abs(det) < 1e-18) continue;
+      const c11 = Ixx * Izz - Ixz * Ixz, c12 = Ixy * Ixz - Ixx * Iyz, c22 = Ixx * Iyy - Ixy * Ixy;
+      const ox = (c00 * Lx + c01 * Ly + c02 * Lz) / det, oy = (c01 * Lx + c11 * Ly + c12 * Lz) / det, oz = (c02 * Lx + c12 * Ly + c22 * Lz) / det;
+      for (let e = a; e < b; e++) {
+        const q = this.clIdx[e];
+        if (w[q] === 0 || q === gi) continue;
+        const j = q * 3, x = P[j] - cx, y = P[j + 1] - cy, z = P[j + 2] - cz;
+        acc[j] += vx + oy * z - oz * y - (P[j] - Q[j]);
+        acc[j + 1] += vy + oz * x - ox * z - (P[j + 1] - Q[j + 1]);
+        acc[j + 2] += vz + ox * y - oy * x - (P[j + 2] - Q[j + 2]);
+        cnt[q]++;
+      }
+    }
+    for (let q = 0; q < this.np; q++) {
+      if (cnt[q] === 0) continue;
+      const j = q * 3, f = k / cnt[q];
+      Q[j] -= acc[j] * f;
+      Q[j + 1] -= acc[j + 1] * f;
+      Q[j + 2] -= acc[j + 2] * f;
     }
   }
 
@@ -525,20 +618,27 @@ export class PeelSim {
       if (d > 1e-6) {
         const th = Math.acos(Math.max(-1, Math.min(1, y / d)));
         const phi = Math.atan2(z, x) + this.angle;
-        const rmin = th > this.coveredFrom(phi) ? this.rMid(th) + t : this.shape.rFlesh(th) + t / 2 + 0.002;
+        const rmin = th > this.coveredFrom(phi) + 0.05 ? this.rMid(th) + t : this.shape.rFlesh(th) + t / 2 + 0.002;
         if (d < rmin) {
           const nx = x / d, ny = y / d, nz = z / d, push = rmin - d;
           P[j] += nx * push;
           P[j + 1] += ny * push;
           P[j + 2] += nz * push;
+          Q[j] += nx * push; // the push itself is not a velocity (no bounce)
+          Q[j + 1] += ny * push;
+          Q[j + 2] += nz * push;
           this.friction(j, nx, ny, nz, 0.6);
         }
       }
       // ground: rind does not slide on a table
       if (P[j + 1] < y0) {
+        Q[j + 1] += y0 - P[j + 1];
         P[j + 1] = y0;
         this.friction(j, 0, 1, 0, 0.9);
-        Q[j + 1] = P[j + 1];
+        // rolling resistance: a curved shell must not rock on the table for ever
+        Q[j] = P[j] - (P[j] - Q[j]) * 0.75;
+        Q[j + 1] = P[j + 1] - (P[j + 1] - Q[j + 1]) * 0.75;
+        Q[j + 2] = P[j + 2] - (P[j + 2] - Q[j + 2]) * 0.75;
       }
     }
     this.selfCollide();
@@ -559,7 +659,7 @@ export class PeelSim {
   /** Keep layers of the coiled peel from passing through each other (particle spheres, spatial hash). */
   private selfCollide(): void {
     const P = this.P, w = this.w, head = this.hashHead, next = this.hashNext;
-    const r = this.p.thick, cs = 2 * r, min2 = cs * cs, mask = head.length - 1;
+    const r = this.p.thick * 0.62, cs = 2 * r, min2 = cs * cs, mask = head.length - 1;
     const cell = (v: number) => Math.floor(v / cs);
     const hash = (x: number, y: number, z: number) => ((x * 73856093) ^ (y * 19349663) ^ (z * 83492791)) & mask;
     head.fill(-1);
@@ -576,23 +676,80 @@ export class PeelSim {
         for (let oy = -1; oy <= 1; oy++)
           for (let oz = -1; oz <= 1; oz++)
             for (let m = head[hash(cx + ox, cy + oy, cz + oz)]; m !== -1; m = next[m]) {
-              if (m <= k || Math.abs(this.partNode[m] - nk) <= 2) continue;
+              if (m <= k || Math.abs(this.partNode[m] - nk) <= 3) continue;
               const i = m * 3;
               const dx = P[i] - P[j], dy = P[i + 1] - P[j + 1], dz = P[i + 2] - P[j + 2];
               const d2 = dx * dx + dy * dy + dz * dz;
               if (d2 >= min2 || d2 < 1e-12) continue;
-              const d = Math.sqrt(d2), f = (0.5 * (cs - d)) / d;
+              // pieces that touched on the fruit (neighbouring turns, the cap and the first turn) may stay that close
+              const R = this.rest, rd = Math.hypot(R[i] - R[j], R[i + 1] - R[j + 1], R[i + 2] - R[j + 2]);
+              const target = Math.min(cs, rd * 0.9);
+              const d = Math.sqrt(d2);
+              if (d >= target) continue;
+              const f = (0.5 * (target - d)) / d;
               const wk = k === this.grabbed ? 0 : 1, wm = m === this.grabbed ? 0 : 1, s = wk + wm;
               if (s === 0) continue;
-              P[j] -= dx * f * (2 * wk) / s;
-              P[j + 1] -= dy * f * (2 * wk) / s;
-              P[j + 2] -= dz * f * (2 * wk) / s;
-              P[i] += dx * f * (2 * wm) / s;
-              P[i + 1] += dy * f * (2 * wm) / s;
-              P[i + 2] += dz * f * (2 * wm) / s;
+              const fk = (f * 2 * wk) / s, fm = (f * 2 * wm) / s;
+              P[j] -= dx * fk; P[j + 1] -= dy * fk; P[j + 2] -= dz * fk;
+              P[i] += dx * fm; P[i + 1] += dy * fm; P[i + 2] += dz * fm;
+              const Q = this.Q; // separation without bounce
+              Q[j] -= dx * fk; Q[j + 1] -= dy * fk; Q[j + 2] -= dz * fk;
+              Q[i] += dx * fm; Q[i + 1] += dy * fm; Q[i + 2] += dz * fm;
+              // contact soaks up energy: pieces pressed together come to rest instead of buzzing
+              for (const o of [i, j]) for (let c = 0; c < 3; c++) Q[o + c] = P[o + c] - (P[o + c] - Q[o + c]) * 0.6;
             }
     }
   }
 }
 
 export const PEEL_ROWS = ROWS;
+
+/**
+ * Rotation part of a 3x3 matrix A (row-major), by the quaternion iteration of Mueller et al. 2016 ("A Robust Method
+ * to Extract the Rotational Part of Deformations"), warm-started from and written back to q[o..o+3]. R gets the
+ * rotation matrix (row-major).
+ */
+function extractRotation(A: Float64Array, q: Float64Array, o: number, R: Float64Array): void {
+  let x = q[o], y = q[o + 1], z = q[o + 2], w = q[o + 3];
+  for (let it = 0; it < 12; it++) {
+    // R from q
+    const xx = x * x, yy = y * y, zz = z * z, xy = x * y, xz = x * z, yz = y * z, wx = w * x, wy = w * y, wz = w * z;
+    R[0] = 1 - 2 * (yy + zz); R[1] = 2 * (xy - wz); R[2] = 2 * (xz + wy);
+    R[3] = 2 * (xy + wz); R[4] = 1 - 2 * (xx + zz); R[5] = 2 * (yz - wx);
+    R[6] = 2 * (xz - wy); R[7] = 2 * (yz + wx); R[8] = 1 - 2 * (xx + yy);
+    // omega = sum_i r_i x a_i / |sum_i r_i . a_i| over columns i
+    let ox = 0, oy = 0, oz = 0, dot = 0;
+    for (let i = 0; i < 3; i++) {
+      const rx = R[i], ry = R[3 + i], rz = R[6 + i], ax = A[i], ay = A[3 + i], az = A[6 + i];
+      ox += ry * az - rz * ay;
+      oy += rz * ax - rx * az;
+      oz += rx * ay - ry * ax;
+      dot += rx * ax + ry * ay + rz * az;
+    }
+    const s = 1 / (Math.abs(dot) + 1e-12);
+    ox *= s;
+    oy *= s;
+    oz *= s;
+    const ang = Math.hypot(ox, oy, oz);
+    if (ang < 1e-9) break;
+    const h = Math.sin(ang / 2) / ang, cw = Math.cos(ang / 2), ux = ox * h, uy = oy * h, uz = oz * h;
+    // q = dq * q
+    const nx = cw * x + ux * w + uy * z - uz * y;
+    const ny = cw * y - ux * z + uy * w + uz * x;
+    const nz = cw * z + ux * y - uy * x + uz * w;
+    const nw = cw * w - ux * x - uy * y - uz * z;
+    const nl = Math.hypot(nx, ny, nz, nw) || 1;
+    x = nx / nl;
+    y = ny / nl;
+    z = nz / nl;
+    w = nw / nl;
+  }
+  q[o] = x;
+  q[o + 1] = y;
+  q[o + 2] = z;
+  q[o + 3] = w;
+  const xx = x * x, yy = y * y, zz = z * z, xy = x * y, xz = x * z, yz = y * z, wx = w * x, wy = w * y, wz = w * z;
+  R[0] = 1 - 2 * (yy + zz); R[1] = 2 * (xy - wz); R[2] = 2 * (xz + wy);
+  R[3] = 2 * (xy + wz); R[4] = 1 - 2 * (xx + zz); R[5] = 2 * (yz - wx);
+  R[6] = 2 * (xz - wy); R[7] = 2 * (yz + wx); R[8] = 1 - 2 * (xx + yy);
+}

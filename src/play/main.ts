@@ -194,11 +194,11 @@ function tick(dt: number) {
     // the tear follows the hand: pulling down the fruit makes it dive (wider strip), pulling up makes it climb
     const slope = sim.pullSlope();
     sim.steer = Number.isNaN(slope) ? 0 : Math.max(-1, Math.min(1, slope * 1.8));
-    // once it goes, the tear runs ahead of the pull (about one extra node per node pulled off), so three good
+    // once it goes, the tear runs a little ahead of the pull (a quarter node per node pulled off), so three good
     // strokes take the whole peel off
     for (let guard = 0; guard < 5 && !sim.done && (sim.frontStrain() > 0.03 || sim.frontLift() > 0.8); guard++) {
       sim.detachNext(0.1);
-      runCredit += hashNum("run", 1);
+      runCredit += hashNum("run", 0.25);
       for (; runCredit >= 1 && !sim.done; runCredit--) sim.detachNext(0.3);
     }
   } else {
