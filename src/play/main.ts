@@ -345,7 +345,7 @@ const clock = new THREE.Clock();
 let acc = 0;
 function loop() {
   if (!hashFlag("freeze")) {
-    acc = Math.min(acc + clock.getDelta(), 0.1);
+    acc = Math.min(acc + clock.getDelta(), 3 / 60); // never catch up more than 3 steps: a slow frame must not snowball
     while (acc >= 1 / 60) {
       tick(1 / 60);
       acc -= 1 / 60;

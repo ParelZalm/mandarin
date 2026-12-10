@@ -482,6 +482,7 @@ export class PeelSim {
         P[j] += dx;
         P[j + 1] += dy;
         P[j + 2] += dz;
+        this.fruitPush(j, this.shape.cy + this.lift, false); // the hand cannot pull the peel through the fruit
       }
       for (let it = 0; it < iterations; it++) this.shapeMatch(0.9);
       this.collide();
@@ -550,6 +551,29 @@ export class PeelSim {
         A[6] += pz * qx; A[7] += pz * qy; A[8] += pz * qz;
       }
       extractRotation(A, this.clQ, c * 4, Rm);
+      // a violent move can leave the warm-started fit in a wrong (flipped) solution: retry from the three
+      // half-turns of it and keep the best fit (largest trace of R^T A)
+      const fit = (M: Float64Array) => M[0] * A[0] + M[1] * A[1] + M[2] * A[2] + M[3] * A[3] + M[4] * A[4] + M[5] * A[5] + M[6] * A[6] + M[7] * A[7] + M[8] * A[8];
+      if (fit(Rm) < 0.5 * (Math.abs(A[0]) + Math.abs(A[4]) + Math.abs(A[8]))) {
+        const q0 = this.clQ.slice(c * 4, c * 4 + 4), tq = new Float64Array(4), tR = new Float64Array(9);
+        let best = fit(Rm);
+        for (let ax = 0; ax < 3; ax++) {
+          // q * (half turn about axis ax)
+          const [x, y, z, ww] = q0, h = [0, 0, 0];
+          h[ax] = 1;
+          tq[0] = ww * h[0] + x * 0 + y * h[2] - z * h[1];
+          tq[1] = ww * h[1] - x * h[2] + y * 0 + z * h[0];
+          tq[2] = ww * h[2] + x * h[1] - y * h[0] + z * 0;
+          tq[3] = -x * h[0] - y * h[1] - z * h[2];
+          extractRotation(A, tq, 0, tR);
+          const f = fit(tR);
+          if (f > best) {
+            best = f;
+            Rm.set(tR);
+            this.clQ.set(tq, c * 4);
+          }
+        }
+      }
       for (let e = a; e < b; e++) {
         const k = this.clIdx[e];
         if (w[k] === 0 || k === gi) continue;
@@ -640,28 +664,22 @@ export class PeelSim {
     for (let k = 0; k < this.np; k++) {
       if (w[k] === 0 || k === this.grabbed) continue;
       const j = k * 3;
-      // fruit: bare flesh above the tear line, the still-attached rind below it
-      const x = P[j], y = P[j + 1] - cy, z = P[j + 2];
-      const d = Math.sqrt(x * x + y * y + z * z);
-      if (d > 1e-6) {
-        const th = Math.acos(Math.max(-1, Math.min(1, y / d)));
-        const phi = Math.atan2(z, x) + this.angle;
-        const rmin = th > this.coveredFrom(phi) + 0.05 ? this.rMid(th) + t : this.shape.rFlesh(th) + t / 2 + 0.002;
-        if (d < rmin) {
-          const nx = x / d, ny = y / d, nz = z / d, push = rmin - d;
-          P[j] += nx * push;
-          P[j + 1] += ny * push;
-          P[j + 2] += nz * push;
-          Q[j] += nx * push; // the push itself is not a velocity (no bounce)
-          Q[j + 1] += ny * push;
-          Q[j + 2] += nz * push;
-          this.friction(j, nx, ny, nz, 0.6);
-        }
-      }
+      this.fruitPush(j, cy, true);
       // ground: rind does not slide on a table
       if (P[j + 1] < y0) {
-        Q[j + 1] += y0 - P[j + 1];
+        const pen = y0 - P[j + 1];
+        Q[j + 1] += pen;
         P[j + 1] = y0;
+        // Coulomb friction in position form: the sideways slip this substep is cancelled up to mu x how hard the
+        // point is pressed into the table. A resting peel cannot creep; a real shove or a shape correction slides.
+        const S = this.Pprev, sx = P[j] - S[j], sz = P[j + 2] - S[j + 2], slip = Math.hypot(sx, sz), hold = 1.2 * pen;
+        if (slip > 1e-12) {
+          const f = Math.min(1, hold / slip);
+          P[j] -= sx * f;
+          P[j + 2] -= sz * f;
+          Q[j] -= sx * f;
+          Q[j + 2] -= sz * f;
+        }
         this.friction(j, 0, 1, 0, 0.9);
         // rolling resistance: a curved shell must not rock on the table for ever
         Q[j] = P[j] - (P[j] - Q[j]) * 0.75;
@@ -670,6 +688,44 @@ export class PeelSim {
       }
     }
     this.selfCollide();
+  }
+
+  /**
+   * Keep a particle out of the fruit: bare flesh above the tear line, the still-attached rind below it. Under the
+   * fruit's equator the push is sideways, not down: rind caught between the fruit and the table is squeezed out
+   * instead of being pressed into the table (which no push could satisfy, and which kept it buzzing for ever).
+   */
+  private fruitPush(j: number, cy: number, contact: boolean): void {
+    const P = this.P, Q = this.Q, t = this.p.thick;
+    const x = P[j], y = P[j + 1] - cy, z = P[j + 2];
+    const d = Math.sqrt(x * x + y * y + z * z);
+    if (d < 1e-6) return;
+    const th = Math.acos(Math.max(-1, Math.min(1, y / d)));
+    const phi = Math.atan2(z, x) + this.angle;
+    const rmin = th > this.coveredFrom(phi) + 0.05 ? this.rMid(th) + t : this.shape.rFlesh(th) + t / 2 + 0.002;
+    if (d >= rmin) return;
+    let nx = x / d, ny = y / d, nz = z / d, push = rmin - d;
+    if (ny < -0.25) {
+      const h = Math.hypot(x, z), need = Math.sqrt(Math.max(rmin * rmin - y * y, 0));
+      if (h > 1e-4) {
+        nx = x / h;
+        nz = z / h;
+      } else {
+        nx = 1;
+        nz = 0;
+      }
+      ny = 0;
+      push = need - h;
+      if (push <= 0) return;
+    }
+    P[j] += nx * push;
+    P[j + 1] += ny * push;
+    P[j + 2] += nz * push;
+    if (!contact) return;
+    Q[j] += nx * push; // the push itself is not a velocity (no bounce)
+    Q[j + 1] += ny * push;
+    Q[j + 2] += nz * push;
+    this.friction(j, nx, ny, nz, 0.6);
   }
 
   /** Remove part of the tangential velocity (and all of the inward one) after a contact. */
@@ -722,7 +778,8 @@ export class PeelSim {
     for (let k = 0; k < this.np; k++) {
       if (w[k] === 0) continue;
       const jk = k * 3, nk = this.partNode[k], wp = k === gi ? 0 : 1;
-      for (let e = head[hash(cell(P[jk]), cell(P[jk + 1]), cell(P[jk + 2]))]; e !== -1; e = eNext[e]) {
+      let budget = 96; // bounded work per particle, even if the peel is bunched up in one spot
+      for (let e = head[hash(cell(P[jk]), cell(P[jk + 1]), cell(P[jk + 2]))]; e !== -1 && budget-- > 0; e = eNext[e]) {
         const t = eTri[e], a = T[3 * t], b = T[3 * t + 1], c = T[3 * t + 2];
         if (a === k || b === k || c === k || Math.abs(this.triNode[t] - nk) <= 3) continue;
         const ja = a * 3, jb = b * 3, jc = c * 3;
@@ -749,13 +806,9 @@ export class PeelSim {
         if (den < 1e-14) continue;
         const b1 = (vv * qu - uv * qv) / den, b2 = (uu * qv - uv * qu) / den, b0 = 1 - b1 - b2;
         if (b0 < -0.02 || b1 < -0.02 || b2 < -0.02) continue;
-        // side by side on the fruit (edge to edge along a tear line): not a collision
-        const rmin = Math.min(
-          Math.hypot(R[ja] - R[jk], R[ja + 1] - R[jk + 1], R[ja + 2] - R[jk + 2]),
-          Math.hypot(R[jb] - R[jk], R[jb + 1] - R[jk + 1], R[jb + 2] - R[jk + 2]),
-          Math.hypot(R[jc] - R[jk], R[jc + 1] - R[jk + 1], R[jc + 2] - R[jk + 2]),
-        );
-        if (rmin < 0.6 * this.p.spacing && Math.abs(d0) < 0.5 * sep * (Math.hypot(mx, my, mz) || 1)) continue;
+        // pieces that lay against each other on the fruit (neighbouring turns along a tear line, a cap and the turn
+        // around it) may stay that way: not a collision
+        if (restTriDist2(R, jk, ja, jb, jc) < 1.5 * sep * (1.5 * sep)) continue;
         // push particle and triangle apart along the normal (the hand and the attached rind do not move)
         const wa = a === gi ? 0 : w[a], wb = b === gi ? 0 : w[b], wc = c === gi ? 0 : w[c];
         const den2 = wp + b0 * b0 * wa + b1 * b1 * wb + b2 * b2 * wc;
@@ -775,6 +828,36 @@ export class PeelSim {
 }
 
 export const PEEL_ROWS = ROWS;
+
+/** Squared distance from rest point k to rest triangle (a, b, c), all given as offsets into R (closest point, Ericson). */
+function restTriDist2(R: Float32Array, k: number, a: number, b: number, c: number): number {
+  const ax = R[a], ay = R[a + 1], az = R[a + 2];
+  const abx = R[b] - ax, aby = R[b + 1] - ay, abz = R[b + 2] - az, acx = R[c] - ax, acy = R[c + 1] - ay, acz = R[c + 2] - az;
+  const apx = R[k] - ax, apy = R[k + 1] - ay, apz = R[k + 2] - az;
+  const d1 = abx * apx + aby * apy + abz * apz, d2 = acx * apx + acy * apy + acz * apz;
+  const at = (u: number, v: number) => {
+    const x = apx - u * abx - v * acx, y = apy - u * aby - v * acy, z = apz - u * abz - v * acz;
+    return x * x + y * y + z * z;
+  };
+  if (d1 <= 0 && d2 <= 0) return at(0, 0);
+  const bpx = apx - abx, bpy = apy - aby, bpz = apz - abz;
+  const d3 = abx * bpx + aby * bpy + abz * bpz, d4 = acx * bpx + acy * bpy + acz * bpz;
+  if (d3 >= 0 && d4 <= d3) return at(1, 0);
+  const vc = d1 * d4 - d3 * d2;
+  if (vc <= 0 && d1 >= 0 && d3 <= 0) return at(d1 / (d1 - d3), 0);
+  const cpx = apx - acx, cpy = apy - acy, cpz = apz - acz;
+  const d5 = abx * cpx + aby * cpy + abz * cpz, d6 = acx * cpx + acy * cpy + acz * cpz;
+  if (d6 >= 0 && d5 <= d6) return at(0, 1);
+  const vb = d5 * d2 - d1 * d6;
+  if (vb <= 0 && d2 >= 0 && d6 <= 0) return at(0, d2 / (d2 - d6));
+  const va = d3 * d6 - d5 * d4;
+  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
+    const t = (d4 - d3) / (d4 - d3 + (d5 - d6));
+    return at(1 - t, t);
+  }
+  const den = 1 / (va + vb + vc);
+  return at(vb * den, vc * den);
+}
 
 /**
  * Rotation part of a 3x3 matrix A (row-major), by the quaternion iteration of Mueller et al. 2016 ("A Robust Method
