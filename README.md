@@ -4,6 +4,8 @@ A portfolio built around a peeled mandarin rendered in WebGL (three.js). Each se
 
 **Play** (`/play/`) is a separate toy: peel the mandarin in one continuous spiral. Click to let the peel unwind by itself, or grab the stem cap and pull. The fruit turns with your pull and the strip tears off along the spiral cut.
 
+Peeling by hand is a small game. The slower and steadier you pull, the narrower the strip tears. A narrower strip makes more turns, so the peel gets longer (up to about twice as long). A narrow strip is weak, though: speed up while it is still narrow and the risk meter fills, and at full the peel snaps off at the fruit (grab the torn edge to go on). Flinging the loose peel about too wildly breaks it at the hand. The score is the longest piece in centimetres. The best score is kept in the browser. The auto peel does not score.
+
 ## Structure
 
 - `public/index.html` is the portfolio: one self-contained page (model and baked photo textures inlined), copied to the site as-is.
@@ -13,6 +15,7 @@ A portfolio built around a peeled mandarin rendered in WebGL (three.js). Each se
   - `peel.ts` simulates the peel as a ribbon of particles (position-based dynamics);
   - `peelMesh.ts` turns the particles into a solid strip;
   - `materials.ts` has the photo-lit fruit and the procedural rind;
+  - `game.ts` has the care / risk / score rules;
   - `main.ts` sets up the scene and the interaction.
 
 ## Develop

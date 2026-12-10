@@ -14,9 +14,15 @@
  * non-rigid motion inside a cluster is damped away, and once the peel is still it sleeps.
  *
  * The tear is not a fixed cut. The line between this turn and the next is an offset curve tear(b) (b = spiral
- * parameter of the line, in turns); it starts with a natural wander and is rewritten as the peel comes off: pulling
- * the strip down makes the tear dive (wider strip), pulling it up makes it climb (narrower strip). The next turn's
- * upper edge follows the same curve, so the pieces always fit.
+ * parameter of the line, in turns), written as the peel comes off: the strip's width is set by the controller
+ * (a careful, slow peel tears a narrow strip), nudged by the pull and a little wander. The next turn's upper edge
+ * follows the same curve, so the pieces always fit. Because the width is free, so is the number of turns: the part
+ * still on the fruit is laid out again after every tear (the lines not yet torn continue at the current width, and
+ * the spiral ends where that reaches the bottom cap). A narrow strip makes a long peel; the node arrays are sized
+ * for that, and the nodes past the end are parked (collapsed onto the last one).
+ *
+ * The peel can break (snap) between two nodes. Each piece then has its own shape-matching clusters; the mesh leaves
+ * a gap there.
  *
  * Coordinates: "fruit space" has the fruit's vertical axis at x = z = 0. The fruit is turned by angle A about y and
  * lifted by L; world = Ry(A) * local + (0, L, 0).
@@ -46,7 +52,10 @@ const CL_S = 3; // stride between clusters (they overlap by CL_W - CL_S nodes)
 const PIN_W = 4; // weight of the attached row at the peel front when a cluster finds its placement
 const GRAB_W = 40; // ...and of the particle held by the hand (the hand wins)
 const TEAR_RES = 240; // tear-line samples per turn
-const TEAR_MAX = 0.75; // max drift of the tear line from the plain spiral, as a fraction of the band height
+const TEAR_MAX = 0.75; // max drift of the tear line where the strip starts (it must meet the top cap)
+const MIN_WIDTH = 0.45; // narrowest strip, as a fraction of the plain spiral's band height
+const CAPACITY = 2.3; // node arrays are this many times the plain spiral's length (room for a careful peel)
+const BOTTOM = 1 << 20; // triNode of the bottom cap's triangles (it belongs after the last active node)
 
 /** Small deterministic PRNG, so a rewrap gives a new but reproducible tear wander. */
 function mulberry(seed: number) {
@@ -60,8 +69,20 @@ function mulberry(seed: number) {
 }
 
 export class PeelSim {
-  readonly n: number;
+  readonly n: number; // node capacity
   readonly np: number;
+  nEnd = 0; // nodes in use: the spiral ends at node nEnd - 1 (more turns for a narrower strip)
+  tEnd = 0; // spiral position (turns) where the strip ends in the bottom cap
+  private dEnd = 0; // band height at the end (sizes the bottom cap)
+  width = 1; // strip width for the next tear, as a fraction of the plain band height (set by the controller)
+  readonly cut: Uint8Array; // cut[c] = 1: the peel is broken between node c - 1 and c
+  readonly segA: Int32Array; // per node: first node of its piece
+  readonly segB: Int32Array; // per node: end (exclusive) of its piece
+  topoVersion = 0; // bumps when the pieces or the node count change
+  readonly snaps: number[] = []; // breaks since the controller last looked (node index of each cut)
+  snapLimit = Infinity; // stretch / squash between two loose nodes that breaks the peel (fraction of rest length)
+  maxStrain = 0; // largest such strain in the last step (for tuning)
+  private readonly tension: Float32Array; // per node boundary: stretch of the middle row, smoothed over ~0.1 s
   readonly P: Float32Array; // positions (world)
   readonly Q: Float32Array; // previous positions (world)
   readonly rest: Float32Array; // rest positions (fruit space), middle of the rind
@@ -80,9 +101,10 @@ export class PeelSim {
   tearVersion = 0; // bumps whenever the tear line changes (the mesh re-reads its rest geometry then)
   readonly grabTarget = { x: 0, y: 0, z: 0 };
 
-  private readonly clStart: Int32Array; // shape-matching clusters (CSR over particle indices)
-  private readonly clIdx: Int32Array;
-  private readonly clQ: Float64Array; // per cluster: last rotation (quaternion x, y, z, w), to warm-start the next fit
+  private clStart = new Int32Array(1); // shape-matching clusters (CSR over particle indices)
+  private clIdx = new Int32Array(0);
+  private clQ = new Float64Array(0); // per cluster: last rotation (quaternion x, y, z, w), to warm-start the next fit
+  private clKey: number[] = []; // per cluster: which nodes it covers (to carry clQ over a rebuild)
   private readonly acc: Float32Array; // scratch: summed corrections
   private readonly cnt: Float32Array;
   private sleeping = false;
@@ -91,7 +113,8 @@ export class PeelSim {
   private sleepAngle = 0;
   private sleepLift = 0;
   private readonly delta: number; // band height per turn (radians of polar angle)
-  private readonly tear: Float32Array; // tear-line offset (radians) sampled along b in [0, turns + 1]
+  private readonly tear: Float32Array; // tear-line offset (radians) sampled along b
+  private gW = TEAR_RES; // last tear sample written by a tear (beyond it: the predicted continuation)
   private tearPrev = 0; // offset written at the last detached node
   private wanderW = 0; // slow random wander of the strip width (fraction of the band height)
   private rand = mulberry(7);
@@ -108,56 +131,29 @@ export class PeelSim {
   constructor(readonly shape: FruitShape, readonly p: PeelParams) {
     const T = p.turns;
     this.delta = Math.PI / (T + 1);
-    this.tear = new Float32Array((T + 1) * TEAR_RES + 2);
+    this.tear = new Float32Array((Math.ceil(T / MIN_WIDTH) + 4) * TEAR_RES + 2);
 
-    // node placement: equal arc length along the centre line of an untorn spiral
-    const N = 6000, arc = new Float64Array(N + 1);
-    let prev = this.proxy(0);
+    // capacity: the plain spiral's length (centre line), times the room for a narrow strip
+    const N = 6000;
+    let total = 0, prev = this.proxy0(0);
     for (let k = 1; k <= N; k++) {
-      const c = this.proxy((k / N) * T);
-      arc[k] = arc[k - 1] + Math.hypot(c[0] - prev[0], c[1] - prev[1], c[2] - prev[2]);
+      const c = this.proxy0((k / N) * T);
+      total += Math.hypot(c[0] - prev[0], c[1] - prev[1], c[2] - prev[2]);
       prev = c;
     }
-    const total = arc[N];
-    this.n = Math.max(8, Math.ceil(total / p.spacing) + 1);
+    this.n = Math.ceil((Math.ceil(total / p.spacing) + 1) * CAPACITY);
     this.np = this.n * ROWS + 2 * CAP_N;
     this.cap = [this.n * ROWS, this.n * ROWS + CAP_N];
     this.nodeU = new Float32Array(this.n);
     this.nodeArc = new Float32Array(this.n);
-    for (let i = 0, k = 0; i < this.n; i++) {
-      const s = (i / (this.n - 1)) * total;
-      while (k < N - 1 && arc[k + 1] < s) k++;
-      const f = (s - arc[k]) / Math.max(arc[k + 1] - arc[k], 1e-12);
-      this.nodeU[i] = ((k + f) / N) * T;
-      this.nodeArc[i] = s;
-    }
+    this.cut = new Uint8Array(this.n + 1);
+    this.segA = new Int32Array(this.n);
+    this.segB = new Int32Array(this.n);
     this.partNode = new Int32Array(this.np);
     for (let k = 0; k < this.np; k++) this.partNode[k] = k < this.cap[0] ? (k / ROWS) | 0 : k < this.cap[1] ? -1 : this.n;
-
     this.rest = new Float32Array(this.np * 3);
     this.restN = new Float32Array(this.np * 3);
-    this.seedTear();
-    for (let k = 0; k < this.np; k++) this.placeRest(k);
 
-    // shape-matching clusters: overlapping runs of CL_W nodes (all rows); each cap with the first / last few nodes
-    const clusters: number[][] = [];
-    const nodes = (a: number, b: number) => {
-      const out: number[] = [];
-      for (let i = Math.max(0, a); i < Math.min(this.n, b); i++) for (let r = 0; r < ROWS; r++) out.push(i * ROWS + r);
-      return out;
-    };
-    for (let s0 = 0; ; s0 += CL_S) {
-      clusters.push(nodes(s0, s0 + CL_W));
-      if (s0 + CL_W >= this.n) break;
-    }
-    for (let c = 0; c < 2; c++) {
-      const caps = Array.from({ length: CAP_N }, (_, q) => this.cap[c] + q);
-      clusters.push(caps.concat(c === 0 ? nodes(0, CL_W - 2) : nodes(this.n - CL_W + 2, this.n)));
-    }
-    this.clStart = new Int32Array(clusters.length + 1);
-    clusters.forEach((cl, i) => (this.clStart[i + 1] = this.clStart[i] + cl.length));
-    this.clIdx = Int32Array.from(clusters.flat());
-    this.clQ = new Float64Array(clusters.length * 4);
     this.acc = new Float32Array(this.np * 3);
     this.P0 = new Float32Array(this.np * 3);
     this.cnt = new Float32Array(this.np);
@@ -174,7 +170,7 @@ export class PeelSim {
         TN.push(i, i);
       }
     for (let c = 0; c < 2; c++) {
-      const c0 = this.cap[c], node = c === 0 ? -1 : this.n;
+      const c0 = this.cap[c], node = c === 0 ? -1 : BOTTOM;
       for (let m = 0; m < CAP_M; m++) {
         const i0 = c0 + 1 + m, i1 = i0 + 1, r0 = c0 + CAP_M + 2 + m, r1 = r0 + 1;
         TR.push(c0, i0, i1, i0, i1, r0, i1, r1, r0);
@@ -188,31 +184,186 @@ export class PeelSim {
     this.Pprev = new Float32Array(this.np * 3);
     this.slack = new Uint8Array(this.np);
     this.slackCool = new Uint16Array(this.np);
+    this.tension = new Float32Array(this.n + 1);
     this.reset(false);
   }
 
-  /** Rewrap: every node back on the fruit, with a fresh tear wander. */
+  /** Rewrap: every node back on the fruit, in one piece, with a fresh tear wander. */
   reset(newTear = true): void {
-    if (newTear) {
-      this.rand = mulberry(++this.seed);
-      this.seedTear();
-      for (let k = 0; k < this.np; k++) this.placeRest(k);
-    }
+    if (newTear) this.rand = mulberry(++this.seed);
     this.sleeping = false;
     this.calm = 0;
-    for (let c = 0; c < this.clQ.length; c += 4) this.clQ.set([0, 0, 0, 1], c);
     this.front = 0;
     this.grabbed = -1;
     this.steer = 0;
+    this.width = 1;
     this.tearPrev = 0;
     this.wanderW = 0;
+    this.tear.fill(0);
+    this.gW = TEAR_RES;
+    this.cut.fill(0);
+    this.tension.fill(0);
+    this.snaps.length = 0;
+    this.slack.fill(0);
+    this.slackCool.fill(0);
+    this.nEnd = -1; // force a topology rebuild
+    this.clKey = [];
+    this.relayout(0);
+    this.clQ.fill(0);
+    for (let c = 3; c < this.clQ.length; c += 4) this.clQ[c] = 1;
     this.w.fill(0);
     this.pinAll();
     this.Q.set(this.P);
   }
 
   get done(): boolean {
-    return this.front >= this.n;
+    return this.front >= this.nEnd;
+  }
+
+  /**
+   * Lay out the rind that is still on the fruit, from node `from` on (its spiral position is kept): the lines not yet
+   * torn continue at the current width from the last torn one, the spiral ends where that meets the bottom cap, and
+   * the nodes are spread evenly along the centre line up to there.
+   */
+  private relayout(from: number): void {
+    const D = this.delta, w = Math.max(MIN_WIDTH, this.width) * D, tear = this.tear;
+    const bW = this.gW / TEAR_RES, BW = bW * D + tear[this.gW];
+    for (let g = this.gW + 1; g < tear.length; g++) {
+      const b = g / TEAR_RES;
+      tear[g] = BW + (b - bW) * w - b * D;
+    }
+    // the end: the first line that is within one band of the bottom pole
+    const u0 = from > 0 ? this.nodeU[from] : 0, bMin = Math.max(1.5, u0 + 0.05);
+    const B = (b: number) => b * D + this.tearAt(b);
+    let tEnd = bMin;
+    if (B(bMin) < Math.PI - w) {
+      let g = Math.ceil(bMin * TEAR_RES);
+      while (g < tear.length - 2 && (g / TEAR_RES) * D + tear[g] < Math.PI - w) g++;
+      const b1 = g / TEAR_RES, b0 = b1 - 1 / TEAR_RES, f0 = B(b0) - (Math.PI - w), f1 = B(b1) - (Math.PI - w);
+      tEnd = Math.max(bMin, f1 > f0 ? b0 + (b1 - b0) * (-f0 / (f1 - f0)) : b1);
+    }
+    this.tEnd = tEnd;
+    this.dEnd = Math.max(MIN_WIDTH * D, Math.PI - B(tEnd));
+    // nodes: even steps of arc length along the centre line, the last one at the end
+    const N = Math.max(64, Math.ceil((tEnd - u0) * 600)), arc = new Float64Array(N + 1);
+    let prev = this.proxy(u0);
+    for (let k = 1; k <= N; k++) {
+      const c = this.proxy(u0 + ((tEnd - u0) * k) / N);
+      arc[k] = arc[k - 1] + Math.hypot(c[0] - prev[0], c[1] - prev[1], c[2] - prev[2]);
+      prev = c;
+    }
+    const len = arc[N], count = Math.max(1, Math.min(this.n - 1 - from, Math.round(len / this.p.spacing)));
+    const a0 = from > 0 ? this.nodeArc[from] : 0;
+    for (let c = 0, k = 0; c <= count; c++) {
+      const sArc = (c / count) * len;
+      while (k < N - 1 && arc[k + 1] < sArc) k++;
+      const f = (sArc - arc[k]) / Math.max(arc[k + 1] - arc[k], 1e-12);
+      this.nodeU[from + c] = c === 0 ? u0 : u0 + ((tEnd - u0) * (k + f)) / N;
+      this.nodeArc[from + c] = a0 + sArc;
+    }
+    const nEnd = from + count + 1;
+    for (let i = nEnd; i < this.n; i++) {
+      this.nodeU[i] = tEnd;
+      this.nodeArc[i] = this.nodeArc[nEnd - 1];
+    }
+    // everything still on the fruit moves to its new place (the parked nodes collapse onto the last one)
+    for (let k = from * ROWS; k < this.cap[0]; k++) this.placeRest(k);
+    for (let q = 0; q < CAP_N; q++) {
+      if (from === 0) this.placeRest(this.cap[0] + q);
+      this.placeRest(this.cap[1] + q);
+    }
+    if (nEnd !== this.nEnd) {
+      this.nEnd = nEnd;
+      this.rebuildTopology();
+    }
+    this.tearVersion++;
+  }
+
+  /** Pieces and clusters, after a break or a change of the node count. */
+  private rebuildTopology(): void {
+    const n = this.nEnd;
+    for (let i = 0, a = 0; i < n; i++) {
+      if (this.cut[i]) a = i;
+      this.segA[i] = a;
+    }
+    for (let i = n - 1, b = n; i >= 0; i--) {
+      this.segB[i] = b;
+      if (this.cut[i]) b = i;
+    }
+    for (let q = 0; q < CAP_N; q++) this.partNode[this.cap[1] + q] = n;
+    // shape-matching clusters: overlapping runs of CL_W nodes (all rows) within each piece; each cap with the first /
+    // last few nodes of its piece
+    const clusters: number[][] = [], keys: number[] = [];
+    const nodes = (a: number, b: number) => {
+      const out: number[] = [];
+      for (let i = Math.max(0, a); i < Math.min(n, b); i++) for (let r = 0; r < ROWS; r++) out.push(i * ROWS + r);
+      return out;
+    };
+    for (let a = 0; a < n; a = this.segB[a]) {
+      const b = this.segB[a];
+      for (let s0 = a; ; s0 += CL_S) {
+        const e = Math.min(s0 + CL_W, b);
+        clusters.push(nodes(s0, e));
+        keys.push(s0 * 4096 + e);
+        if (s0 + CL_W >= b) break;
+      }
+    }
+    const caps = (c: number) => Array.from({ length: CAP_N }, (_, q) => this.cap[c] + q);
+    clusters.push(caps(0).concat(nodes(0, Math.min(CL_W - 2, this.segB[0]))));
+    keys.push(-1);
+    clusters.push(caps(1).concat(nodes(Math.max(n - CL_W + 2, this.segA[n - 1]), n)));
+    keys.push(-2);
+    // carry the warm-start rotations over to the clusters that cover the same nodes
+    const old = new Map<number, number>();
+    this.clKey.forEach((key, c) => old.set(key, c));
+    const q = new Float64Array(clusters.length * 4);
+    keys.forEach((key, c) => {
+      const o = old.get(key);
+      if (o !== undefined) q.set(this.clQ.subarray(o * 4, o * 4 + 4), c * 4);
+      else q[c * 4 + 3] = 1;
+    });
+    this.clQ = q;
+    this.clKey = keys;
+    this.clStart = new Int32Array(clusters.length + 1);
+    clusters.forEach((cl, i) => (this.clStart[i + 1] = this.clStart[i] + cl.length));
+    this.clIdx = Int32Array.from(clusters.flat());
+    this.topoVersion++;
+  }
+
+  /** Break the peel between node c - 1 and c, if both pieces keep at least minNodes nodes (no crumbs). */
+  snap(c: number, minNodes = 6): boolean {
+    if (c <= 0 || c >= this.nEnd || this.cut[c]) return false;
+    const rightLoose = Math.min(this.segB[c], this.front) - c;
+    if (c - this.segA[c - 1] < minNodes || this.segB[c] - c < 2 || (rightLoose > 0 && rightLoose < minNodes)) return false;
+    this.cut[c] = 1;
+    this.rebuildTopology();
+    this.snaps.push(c);
+    this.sleeping = false;
+    this.calm = 0;
+    return true;
+  }
+
+  /** The strip at the peel front is not hanging from anything loose (not started yet, or it broke right there). */
+  get frontLoose(): boolean {
+    return this.front < this.nEnd && (this.front === 0 || this.cut[this.front] === 1);
+  }
+
+  /** Is the hand holding the piece that is still tearing off the fruit? */
+  pullingFront(): boolean {
+    const g = this.grabbed;
+    if (g < 0 || this.front === 0 || this.front >= this.nEnd || this.cut[this.front]) return false;
+    const i = Math.max(0, this.partNode[g]);
+    return i < this.front && this.segA[i] === this.segA[this.front];
+  }
+
+  /** The loose pieces: first node, end node (exclusive) and length along the centre line (world units). */
+  pieces(): { a: number; b: number; len: number }[] {
+    const out: { a: number; b: number; len: number }[] = [];
+    for (let a = 0; a < Math.min(this.front, this.nEnd); a = this.segB[a]) {
+      const b = Math.min(this.segB[a], this.front);
+      out.push({ a, b, len: this.nodeArc[b - 1] - this.nodeArc[a] + this.p.spacing });
+    }
+    return out;
   }
 
   // ---- spiral geometry ----
@@ -222,8 +373,8 @@ export class PeelSim {
     return u < 1 ? this.capRadius(u) : u * this.delta + this.tearAt(u);
   }
   lo(u: number): number {
-    const T = this.p.turns;
-    return u > T - 1 ? Math.PI - this.capRadius(T - u) : (u + 1) * this.delta + this.tearAt(u + 1);
+    const T = this.tEnd;
+    return u > T - 1 ? Math.PI - this.dEnd * (CAP_FRAC + (1 - CAP_FRAC) * Math.max(0, Math.min(1, T - u))) : (u + 1) * this.delta + this.tearAt(u + 1);
   }
   /** Cap rim radius (polar angle from the pole) at fraction f of the way around: the first turn's upper edge. */
   capRadius(f: number): number {
@@ -247,23 +398,13 @@ export class PeelSim {
     const f = Math.max(0, Math.min(this.tear.length - 2, b * TEAR_RES)), i = Math.floor(f), t = f - i;
     return this.tear[i] * (1 - t) + this.tear[i + 1] * t;
   }
-  /** The tear may only wander between the first and the last turn (it must meet the caps exactly). */
-  private tearRamp(b: number): number {
-    const T = this.p.turns, s = (x: number) => Math.max(0, Math.min(1, x / 0.2));
-    return s(b - 1) * s(T - b);
-  }
-  /** A natural wander: a few slow waves with random phases. */
-  private seedTear(): void {
-    const waves = [1.3, 2.9, 5.3, 9.7].map((f) => ({ f, ph: this.rand() * TAU, a: (0.13 / Math.sqrt(f)) * (0.6 + 0.8 * this.rand()) }));
-    for (let i = 0; i < this.tear.length; i++) {
-      const b = i / TEAR_RES;
-      let o = 0;
-      for (const w of waves) o += w.a * Math.sin(w.f * TAU * b + w.ph);
-      this.tear[i] = o * this.delta * this.tearRamp(b);
-    }
-    this.tearVersion++;
-  }
+  /** Centre line of the strip at spiral position u. */
   private proxy(u: number): [number, number, number] {
+    const th = 0.5 * (this.up(u) + this.lo(u)), ph = TAU * u, r = this.rMid(th);
+    return [r * Math.sin(th) * Math.cos(ph), r * Math.cos(th), r * Math.sin(th) * Math.sin(ph)];
+  }
+  /** ...of the plain spiral (constant width). */
+  private proxy0(u: number): [number, number, number] {
     const th = (u + 0.5) * this.delta, ph = TAU * u, r = this.rMid(th);
     return [r * Math.sin(th) * Math.cos(ph), r * Math.cos(th), r * Math.sin(th) * Math.sin(ph)];
   }
@@ -277,9 +418,9 @@ export class PeelSim {
     } else {
       const c = k < this.cap[1] ? 0 : 1, q = k - this.cap[c];
       const ring = q === 0 ? 0 : q <= CAP_M + 1 ? 0.5 : 1, m = q === 0 ? 0 : q <= CAP_M + 1 ? q - 1 : q - CAP_M - 2;
-      const th0 = ring * this.capRadius(m / CAP_M);
+      const f = m / CAP_M, th0 = ring * (c === 0 ? this.capRadius(f) : this.dEnd * (CAP_FRAC + (1 - CAP_FRAC) * f));
       th = c === 0 ? th0 : Math.PI - th0;
-      ph = c === 0 ? (TAU * m) / CAP_M : (-TAU * m) / CAP_M;
+      ph = c === 0 ? TAU * f : TAU * (this.tEnd - f);
     }
     const r = this.rMid(th), j = k * 3;
     const dx = Math.sin(th) * Math.cos(ph), dy = Math.cos(th), dz = Math.sin(th) * Math.sin(ph);
@@ -292,7 +433,7 @@ export class PeelSim {
   }
   /** First node at or after spiral position u. */
   nodeAt(u: number): number {
-    let lo = 0, hi = this.n - 1;
+    let lo = 0, hi = this.nEnd - 1;
     while (lo < hi) {
       const m = (lo + hi) >> 1;
       if (this.nodeU[m] < u) lo = m + 1;
@@ -302,7 +443,7 @@ export class PeelSim {
   }
   /** Polar angle below which the fruit is bare at fruit-space azimuth phi (the tear line at the peel front). */
   private coveredFrom(phi: number): number {
-    if (this.front >= this.n) return 99;
+    if (this.front >= this.nEnd) return 99;
     if (this.front === 0) return 0;
     const uf = this.nodeU[this.front];
     const k = (((phi / TAU - uf) % 1) + 1) % 1;
@@ -328,46 +469,33 @@ export class PeelSim {
   }
 
   /**
-   * Tear node `front` off the fruit. Before it lets go, the tear line under it is decided: it continues from the
-   * last node's offset, nudged by the pull (steer) and a little randomness, so the strip's width wanders and
-   * follows the hand. The node's lower edge and the next turn's upper edge (still on the fruit) move with it.
+   * Tear node `front` off the fruit. Before it lets go, the tear line under it is decided: relative to the line
+   * above it (the previous turn's tear), at the width the controller asks for, nudged by the pull (steer) and a
+   * slow wander. The rind still on the fruit is then laid out again to match.
    */
   detachNext(kick = 0.25, dt = 1 / 600): void {
-    if (this.front >= this.n) return;
+    if (this.front >= this.nEnd) return;
     const i = this.front++;
-    const u = this.nodeU[i], T = this.p.turns;
-    if (u + 1 > 1 && u + 1 < T) {
-      const b0 = i > 0 ? this.nodeU[i - 1] + 1 : u + 1, b1 = u + 1;
-      const D = this.delta, step = Math.max(this.nodeArc[1] - this.nodeArc[0], 1e-6) / 0.04; // ~1 per node at the default spacing
-      // the strip's width is what the hand controls: relative to the line above this node (the previous turn's
-      // tear), the new line goes lower for a wider strip or higher for a narrower one; a slow random wander on top
-      this.wanderW += -this.wanderW * 0.06 * step + (this.rand() - 0.5) * 0.2 * Math.sqrt(step);
+    const u = this.nodeU[i], b1 = u + 1;
+    if (b1 > 1 && b1 < this.tEnd) {
+      const D = this.delta, step = this.p.spacing / 0.04; // ~1 per node at the default spacing
+      this.wanderW += -this.wanderW * 0.06 * step + (this.rand() - 0.5) * 0.12 * Math.sqrt(step);
+      this.wanderW = Math.max(-0.15, Math.min(0.15, this.wanderW));
       const above = u >= 1 ? this.tearAt(u) : 0;
-      const widen = Math.max(-0.4, Math.min(0.5, this.steer * 0.34 + this.wanderW));
+      const widen = Math.max(MIN_WIDTH - 1, Math.min(0.5, this.width - 1 + this.steer * 0.2 + this.wanderW));
       let next = this.tearPrev + Math.max(-0.05 * D * step, Math.min(0.05 * D * step, above + widen * D - this.tearPrev));
-      // the line may drift, but has to come back to meet the caps
-      const lim = TEAR_MAX * D * Math.max(0, Math.min(1, (b1 - 1) / 0.3, (T - b1) / Math.min(1.5, 0.35 * T)));
-      next = Math.max(-lim, Math.min(lim, next));
-      // write the line from the previous node to this one (blend into the seeded wander ahead)
-      const i0 = Math.max(0, Math.floor(b0 * TEAR_RES)), i1 = Math.min(this.tear.length - 1, Math.ceil(b1 * TEAR_RES));
-      for (let g = i0; g <= i1; g++) {
-        const t = i1 > i0 ? (g - i0) / (i1 - i0) : 1;
-        this.tear[g] = this.tearPrev * (1 - t) + next * t;
+      if (b1 < 1.3) {
+        // where the strip starts, the line has to meet the top cap
+        const lim = TEAR_MAX * D * Math.max(0, (b1 - 1) / 0.3);
+        next = Math.max(-lim, Math.min(lim, next));
       }
-      // ...and keep the stretch just ahead smooth (the seeded wander resumes gradually)
-      const ahead = Math.round(0.15 * TEAR_RES);
-      for (let g = i1 + 1; g <= Math.min(this.tear.length - 1, i1 + ahead); g++) {
-        const t = (g - i1) / ahead;
-        this.tear[g] = this.tear[g] * t + next * (1 - t) * this.tearRamp(g / TEAR_RES);
-      }
+      // write the line from the last torn sample to this node
+      const g0 = this.gW, g1 = Math.min(this.tear.length - 1, Math.ceil(b1 * TEAR_RES));
+      for (let g = g0 + 1; g <= g1; g++) this.tear[g] = this.tear[g0] + (next - this.tear[g0]) * ((g - g0) / (g1 - g0));
+      this.gW = Math.max(g0, g1);
       this.tearPrev = next;
-      // move the particles on this line: the lower half of this node and of the attached nodes just ahead (the
-      // blended stretch), and the upper half of the next turn below them
-      const touched: number[] = [];
-      for (let j = i; j < this.n && this.nodeU[j] <= u + 0.17; j++) for (let a = 1; a < ROWS; a++) touched.push(j * ROWS + a);
-      for (let j = this.nodeAt(b0 - 0.02); j < this.n && this.nodeU[j] <= b1 + 0.17; j++) for (let a = 0; a < ROWS - 1; a++) touched.push(j * ROWS + a);
-      for (const k of touched) this.placeRest(k);
-      this.tearVersion++;
+      for (let a = 0; a < ROWS; a++) this.placeRest(i * ROWS + a);
+      this.relayout(this.front);
       this.pinAll();
     }
     this.sleeping = false;
@@ -375,7 +503,7 @@ export class PeelSim {
     const c = Math.cos(this.angle), s = Math.sin(this.angle);
     const parts: number[] = Array.from({ length: ROWS }, (_, a) => i * ROWS + a);
     if (i === 0) for (let q = 0; q < CAP_N; q++) parts.push(this.cap[0] + q);
-    if (i === this.n - 1) for (let q = 0; q < CAP_N; q++) parts.push(this.cap[1] + q);
+    if (i === this.nEnd - 1) for (let q = 0; q < CAP_N; q++) parts.push(this.cap[1] + q);
     for (const k of parts) {
       const j = k * 3;
       this.w[k] = 1;
@@ -388,7 +516,7 @@ export class PeelSim {
 
   /** How far the last peeled node has been pulled off its place on the fruit, in node spacings. */
   frontLift(back = 1): number {
-    if (this.front < back || this.front >= this.n) return 0;
+    if (this.front < back || this.front >= this.nEnd || this.cut[this.front]) return 0;
     const j = ((this.front - back) * ROWS + MID) * 3, tmp = new Float32Array(3);
     this.toWorld(this.rest[j], this.rest[j + 1], this.rest[j + 2], tmp, 0);
     return Math.hypot(this.P[j] - tmp[0], this.P[j + 1] - tmp[1], this.P[j + 2] - tmp[2]) / this.p.spacing;
@@ -396,7 +524,7 @@ export class PeelSim {
 
   /** Stretch of the strip where it leaves the fruit: how much the last peeled node is pulled from the first attached one. */
   frontStrain(): number {
-    if (this.front === 0 || this.front >= this.n) return 0;
+    if (this.front === 0 || this.front >= this.nEnd || this.cut[this.front]) return 0;
     let worst = 0;
     for (let a = 0; a < ROWS; a++) {
       const i = ((this.front - 1) * ROWS + a) * 3, j = (this.front * ROWS + a) * 3;
@@ -412,7 +540,7 @@ export class PeelSim {
    * fruit (the tear should dive), -1 straight up (it should climb). NaN when there is no front.
    */
   pullSlope(): number {
-    if (this.front === 0 || this.front >= this.n) return NaN;
+    if (this.front === 0 || this.front >= this.nEnd || this.cut[this.front]) return NaN;
     const f = (this.front * ROWS + MID) * 3, g = ((this.front - 1) * ROWS + MID) * 3, P = this.P;
     const cy = this.shape.cy + this.lift;
     let nx = P[f], ny = P[f + 1] - cy, nz = P[f + 2];
@@ -433,7 +561,7 @@ export class PeelSim {
 
   /** World azimuth (about the fruit axis) of the last peeled node, or NaN if it is too close to the axis. */
   pullAzimuth(): number {
-    if (this.front === 0) return NaN;
+    if (this.front === 0 || this.cut[Math.min(this.front, this.n)]) return NaN;
     const j = ((this.front - 1) * ROWS + MID) * 3;
     const x = this.P[j], z = this.P[j + 2];
     return Math.hypot(x, z) < 0.05 ? NaN : Math.atan2(z, x);
@@ -441,7 +569,7 @@ export class PeelSim {
 
   /** Fruit-space azimuth of node i. */
   nodePhi(i: number): number {
-    return TAU * this.nodeU[Math.min(i, this.n - 1)];
+    return TAU * this.nodeU[Math.min(i, this.nEnd - 1)];
   }
 
   // ---- simulation ----
@@ -493,9 +621,12 @@ export class PeelSim {
         this.fruitPush(j, this.shape.cy + this.lift, false); // the hand cannot pull the peel through the fruit
       }
       for (let it = 0; it < iterations; it++) this.shapeMatch(0.9);
+      this.limitStretch();
       this.collide();
+      this.limitStretch(); // again: table friction must not hold the strip stretched
     }
     this.rigidify(0.85);
+    this.checkSnap(dt);
     // sleep once nothing has moved noticeably for half a second
     let vmax = 0, v2 = 0, nf = 0;
     for (let k = 0; k < this.np; k++) {
@@ -513,6 +644,61 @@ export class PeelSim {
       this.sleepLift = this.lift;
       Q.set(P);
     }
+  }
+
+  /**
+   * Tension: how far the middle of the loose strip is still stretched after the step, where the limiter could not
+   * hold it (the hand outruns the tear, a throw or a whirl yanks it, the table drags on it). Held too long past
+   * snapLimit, it breaks there.
+   */
+  private checkSnap(dt: number): void {
+    const P = this.P, R = this.rest, k = 1 - Math.exp(-dt / 0.1);
+    let worst = 0, at = -1;
+    for (let c = 1; c < Math.min(this.front, this.nEnd); c++) {
+      if (this.cut[c]) continue;
+      const i = ((c - 1) * ROWS + MID) * 3, j = (c * ROWS + MID) * 3;
+      const d = Math.hypot(P[i] - P[j], P[i + 1] - P[j + 1], P[i + 2] - P[j + 2]);
+      const r = Math.hypot(R[i] - R[j], R[i + 1] - R[j + 1], R[i + 2] - R[j + 2]);
+      this.tension[c] += (Math.max(0, d / r - 1) - this.tension[c]) * k;
+      if (this.tension[c] > worst) {
+        worst = this.tension[c];
+        at = c;
+      }
+    }
+    this.maxStrain = worst;
+    if (worst > this.snapLimit && this.snap(at)) this.tension[at] = 0;
+  }
+
+  /**
+   * Rind hardly stretches. Shape matching alone lets a long strip give at the cluster seams when it is pulled (the
+   * correction cannot travel down a long chain in a few iterations), so each row is strain-limited along its length:
+   * a Gauss-Seidel sweep each way, with the hand and the fruit immovable. The middle row is held tight; the edges
+   * may give a little (a curved shell pressed flat stretches its edges).
+   */
+  private limitStretch(): void {
+    const P = this.P, R = this.rest, w = this.w, gi = this.grabbed, n = this.nEnd;
+    for (let pass = 0; pass < 2; pass++)
+      for (let a = 0; a < ROWS; a++) {
+        const hi = a === MID ? 1.03 : 1.1, lo = a === MID ? 0.92 : 0.85;
+        for (let s = 1; s < n; s++) {
+          const c = pass === 0 ? s : n - s;
+          if (this.cut[c]) continue;
+          const p = (c - 1) * ROWS + a, q = c * ROWS + a;
+          const wp = p === gi ? 0 : w[p], wq = q === gi ? 0 : w[q];
+          if (wp + wq === 0) continue;
+          const i = p * 3, j = q * 3;
+          const dx = P[j] - P[i], dy = P[j + 1] - P[i + 1], dz = P[j + 2] - P[i + 2], d = Math.hypot(dx, dy, dz);
+          const r = Math.hypot(R[j] - R[i], R[j + 1] - R[i + 1], R[j + 2] - R[i + 2]);
+          if (d <= r * hi && d >= r * lo) continue;
+          const f = (d - (d > r * hi ? r * hi : r * lo)) / (d * (wp + wq));
+          P[i] += dx * f * wp;
+          P[i + 1] += dy * f * wp;
+          P[i + 2] += dz * f * wp;
+          P[j] -= dx * f * wq;
+          P[j + 1] -= dy * f * wq;
+          P[j + 2] -= dz * f * wq;
+        }
+      }
   }
 
   /**
@@ -768,8 +954,9 @@ export class PeelSim {
     let ne = 0;
     const nt = T.length / 3;
     for (let t = 0; t < nt; t++) {
-      const a = T[3 * t], b = T[3 * t + 1], c = T[3 * t + 2];
+      const a = T[3 * t], b = T[3 * t + 1], c = T[3 * t + 2], tn = this.triNode[t];
       if (w[a] === 0 && w[b] === 0 && w[c] === 0) continue;
+      if (tn >= 0 && tn < BOTTOM && (tn + 1 >= this.nEnd || this.cut[tn + 1])) continue; // across a break
       let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
       for (const q of [a, b, c]) {
         const j = q * 3;
@@ -793,7 +980,8 @@ export class PeelSim {
       let budget = 96; // bounded work per particle, even if the peel is bunched up in one spot
       for (let e = head[hash(cell(P[jk]), cell(P[jk + 1]), cell(P[jk + 2]))]; e !== -1 && budget-- > 0; e = eNext[e]) {
         const t = eTri[e], a = T[3 * t], b = T[3 * t + 1], c = T[3 * t + 2];
-        if (a === k || b === k || c === k || Math.abs(this.triNode[t] - nk) <= 3) continue;
+        const tn = this.triNode[t] === BOTTOM ? this.nEnd : this.triNode[t];
+        if (a === k || b === k || c === k || Math.abs(tn - nk) <= 3) continue;
         if (this.slack[a] > 0 || this.slack[b] > 0 || this.slack[c] > 0) continue;
         const ja = a * 3, jb = b * 3, jc = c * 3;
         // current plane

@@ -1,10 +1,13 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { loadFruitTextures, pithMaterial, rindMaterial, segmentMaterial } from "./materials";
-import { FruitShape, PeelSim } from "./peel";
+import { PeelGame } from "./game";
+import { FruitShape, PEEL_ROWS, PeelSim } from "./peel";
 import { PeelMesh } from "./peelMesh";
 
-/* Play: peel the mandarin in one continuous spiral. Click to let it unwind by itself, or grab and pull. */
+/* Play: peel the mandarin in one continuous spiral. Click to let it unwind by itself, or grab and pull. Peel by
+   hand for a score: the slower and steadier, the narrower the strip and the longer the peel; hurry while it is
+   narrow (or fling the loose peel about) and it snaps. The longest piece counts. */
 
 const ASSETS = new URL("../assets/", location.href).href;
 const S = 10; // model is in metres; scene units = decimetres (same as the portfolio)
@@ -49,9 +52,35 @@ const PEEL_AZ = Math.atan2(CDIR.z, CDIR.x) - 0.75; // where the auto peel comes 
 let autoArc = 0;
 let runCredit = 0; // tear run-ahead while pulling
 let benchMs = 0; // review: average simulation cost per frame over a fast-forward (#bench)
+const game = new PeelGame();
+let banked = false; // the score of this peel has been settled
+let flash = { text: "", until: 0 };
+const BEST_KEY = "mandarin-play-best-cm";
+function loadBest(): number {
+  try {
+    return +(localStorage.getItem(BEST_KEY) ?? 0) || 0;
+  } catch {
+    return 0;
+  }
+}
+function saveBest(cm: number) {
+  try {
+    localStorage.setItem(BEST_KEY, String(Math.round(cm)));
+  } catch {
+    /* private mode: the best only lasts this visit */
+  }
+}
+let best = loadBest();
 
 const ui = {
   hint: document.getElementById("hint")!,
+  hud: document.getElementById("hud")!,
+  len: document.getElementById("len")!,
+  best: document.getElementById("best")!,
+  care: document.getElementById("care")!,
+  risk: document.getElementById("risk")!,
+  riskRow: document.getElementById("riskrow")!,
+  flash: document.getElementById("flash")!,
   reset: document.getElementById("reset") as HTMLButtonElement,
   loading: document.getElementById("loading")!,
 };
@@ -93,7 +122,9 @@ async function init() {
   liftRest = sim.p.gap + sim.p.thick; // the rind lifts the fruit off the ground by its thickness
   sim.lift = liftRest;
   sim.groundY = groundY;
+  sim.snapLimit = 0.6;
   sim.reset();
+  game.reset(sim);
   peelMesh = new PeelMesh(sim, rindMaterial(tex), shape.rFlesh(Math.PI / 2));
   scene.add(peelMesh.mesh);
 
@@ -163,6 +194,8 @@ const wrap = (a: number) => a - Math.round(a / (Math.PI * 2)) * Math.PI * 2;
 
 function startAuto() {
   if (mode === "done") return;
+  game.scored = false; // the auto peel helped: no score for this one
+  sim.width = 1;
   if (sim.front === 0) sim.detachNext();
   mode = "auto";
   autoArc = sim.nodeArc[sim.front] ?? 0;
@@ -187,7 +220,7 @@ function tick(dt: number) {
       if (autoArc < sim.nodeArc[sim.front] || lag > 0.45) break;
       sim.detachNext(0.35);
     }
-  } else if (sim.grabbed >= 0 && !sim.done) {
+  } else if (sim.pullingFront()) {
     // pulling: the fruit turns to face the pull (like unrolling a spool) and the strip tears off when lifted far enough
     const az = sim.pullAzimuth();
     if (!Number.isNaN(az)) spinTowards(sim.nodePhi(sim.front) - az, 16, dt, 9);
@@ -208,14 +241,53 @@ function tick(dt: number) {
   }
   sim.angle += angVel * dt;
 
+  const snapped = game.update(sim, dt, mode === "manual");
+  if (snapped) showFlash(snapped === "front" ? "Snapped! Grab the edge to go on" : "Snapped! Too wild");
+
   if (sim.done && mode !== "done") {
     mode = "done";
     document.body.classList.add("peeled");
+    bank();
   }
   // once the rind is off, the fruit settles onto the ground
   const liftTarget = sim.done ? 0 : liftRest;
   sim.lift += (liftTarget - sim.lift) * (1 - Math.exp(-6 * dt));
   sim.step(dt);
+  sim.snaps.length = 0;
+}
+
+/** The peel is off: settle its score. */
+function bank() {
+  if (banked) return;
+  banked = true;
+  if (!game.scored) {
+    showFlash("Peeled · peel by hand for a score", 3.5);
+    return;
+  }
+  const pieces = sim.pieces(), cm = PeelGame.longestCm(sim), whole = pieces.length === 1;
+  const record = cm > best + 0.5;
+  if (record) {
+    best = cm;
+    saveBest(best);
+  }
+  showFlash(`${whole ? "In one piece" : `Longest piece of ${pieces.length}`} · ${Math.round(cm)} cm${record ? " · new best!" : ""}`, 5);
+}
+
+function showFlash(text: string, secs = 2.2) {
+  flash = { text, until: performance.now() + secs * 1000 };
+}
+
+function updateHud() {
+  document.body.classList.toggle("scoring", game.scored && mode !== "intact");
+  const cm = sim.front > 0 ? PeelGame.longestCm(sim) : 0;
+  ui.len.textContent = `${Math.round(cm)} cm`;
+  ui.best.textContent = best > 0 ? `best ${Math.round(best)} cm` : "";
+  ui.care.style.setProperty("--v", game.care.toFixed(3));
+  ui.risk.style.setProperty("--v", game.risk.toFixed(3));
+  ui.riskRow.classList.toggle("hot", game.risk > 0.7);
+  const now = performance.now();
+  ui.flash.textContent = flash.text;
+  ui.flash.classList.toggle("on", now < flash.until);
 }
 
 function syncFruit() {
@@ -225,7 +297,7 @@ function syncFruit() {
 
 /* ---------- pointer ---------- */
 const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), grabPlane = new THREE.Plane(), hit = new THREE.Vector3();
-let press: { t: number; x: number; y: number; fromIntact: boolean } | null = null;
+let press: { t: number; x: number; y: number; fromIntact: boolean; grabbed: boolean } | null = null;
 
 function setPointer(e: PointerEvent) {
   const r = canvas.getBoundingClientRect();
@@ -248,6 +320,17 @@ function pick(e: PointerEvent, maxPx: number): number {
   }
   return best;
 }
+function screenDist(e: PointerEvent, k: number): number {
+  const r = canvas.getBoundingClientRect(), v = new THREE.Vector3(sim.P[k * 3], sim.P[k * 3 + 1], sim.P[k * 3 + 2]).project(camera);
+  return Math.hypot(((v.x + 1) / 2) * r.width + r.left - e.clientX, ((1 - v.y) / 2) * r.height + r.top - e.clientY);
+}
+/** Screen distance to the loose edge at the peel front (after a break), if it is within maxPx; else -1. */
+function frontPick(e: PointerEvent, maxPx: number): number {
+  if (!sim.frontLoose || sim.front === 0) return -1;
+  let bestD = Infinity;
+  for (let a = 0; a < PEEL_ROWS; a++) bestD = Math.min(bestD, screenDist(e, sim.front * PEEL_ROWS + a));
+  return bestD <= maxPx ? bestD : -1;
+}
 function grab(k: number) {
   sim.grabbed = k;
   const p = new THREE.Vector3(sim.P[k * 3], sim.P[k * 3 + 1], sim.P[k * 3 + 2]);
@@ -266,7 +349,7 @@ canvas.addEventListener("pointerdown", (e) => {
   if (!sim) return;
   canvas.setPointerCapture(e.pointerId);
   setPointer(e);
-  press = { t: performance.now(), x: e.clientX, y: e.clientY, fromIntact: mode === "intact" };
+  press = { t: performance.now(), x: e.clientX, y: e.clientY, fromIntact: mode === "intact", grabbed: false };
   if (mode === "intact") {
     // lift the cap at the top (stem and all) and hand it to the pointer
     sim.detachNext();
@@ -274,8 +357,14 @@ canvas.addEventListener("pointerdown", (e) => {
     document.body.classList.add("peeling");
     grab(sim.cap[0]);
   } else {
-    const k = pick(e, 70);
-    if (k >= 0) grab(k);
+    const k = pick(e, 70), f = frontPick(e, 70);
+    if (f >= 0 && (k < 0 || f < screenDist(e, k))) {
+      // the peel broke at the fruit: lift the new edge and go on
+      const i = sim.front;
+      sim.detachNext();
+      grab(i * PEEL_ROWS + (PEEL_ROWS >> 1));
+    } else if (k >= 0) grab(k);
+    press.grabbed = sim.grabbed >= 0;
   }
   moveGrab();
 });
@@ -283,7 +372,7 @@ canvas.addEventListener("pointermove", (e) => {
   if (!sim) return;
   setPointer(e);
   moveGrab();
-  if (sim.grabbed < 0) canvas.classList.toggle("pointing", pick(e, 40) >= 0);
+  if (sim.grabbed < 0) canvas.classList.toggle("pointing", pick(e, 40) >= 0 || frontPick(e, 40) >= 0);
 });
 const release = (e: PointerEvent) => {
   if (!sim || !press) return;
@@ -291,7 +380,8 @@ const release = (e: PointerEvent) => {
   sim.grabbed = -1;
   canvas.classList.remove("dragging");
   // a click (rather than a pull) lets the rest of the peel unwind by itself
-  if (click && !sim.done && (press.fromIntact || mode === "manual")) startAuto();
+  // (a tap on the peel itself is just a grab: it must not hand a scored peel to the auto peel by accident)
+  if (click && !sim.done && (press.fromIntact || (mode === "manual" && !press.grabbed))) startAuto();
   press = null;
 };
 canvas.addEventListener("pointerup", release);
@@ -302,6 +392,9 @@ ui.reset.addEventListener("click", () => {
   sim.angle = 0;
   angVel = 0;
   sim.reset();
+  game.reset(sim);
+  banked = false;
+  flash.until = 0;
   mode = "intact";
   document.body.classList.remove("peeling", "peeled");
 });
@@ -353,10 +446,12 @@ function loop() {
   }
   syncFruit();
   peelMesh.update();
+  updateHud();
   ui.hint.textContent =
-    mode === "intact" ? "Click to peel · or grab the top and pull"
-    : mode === "done" ? "Peeled · drag the peel around"
-    : "Pull the peel · click to let it unwind";
+    mode === "intact" ? "Grab the top and pull · slow and steady peels longer · or click to let it unwind"
+    : mode === "done" ? "Peeled · drag the peel around (gently)"
+    : sim.frontLoose ? "Grab the torn edge to go on"
+    : "Pull slowly for a thin, long peel · hurry and it snaps";
   if (benchMs) ui.hint.textContent = `sim ${benchMs.toFixed(2)} ms / frame · ${sim.np} particles`;
   renderer.render(scene, camera);
   requestAnimationFrame(loop);

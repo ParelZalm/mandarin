@@ -69,6 +69,10 @@ function vnoise(x: number, y: number, z: number): number {
  *
  * The edges are ragged: every edge sample is pushed across the strip by a noise of its rest position. The two strips
  * meeting at a tear line sample the same noise, so on the fruit they still fit.
+ *
+ * The buffers are sized for the simulation's node capacity; only the nodes in use are built and drawn (the caps come
+ * first in the index, so a draw range cuts the strip off at its end), and where the peel broke the quads of that
+ * node span are left out.
  */
 export class PeelMesh {
   readonly mesh: THREE.Mesh;
@@ -89,6 +93,12 @@ export class PeelMesh {
   private edges = true;
   private tearVersion = -1;
   private readonly uniforms: { uFrontU: { value: number }; uStarted: { value: number } } | undefined;
+  private readonly index: THREE.BufferAttribute;
+  private readonly pristine: Uint32Array; // the full index (no breaks)
+  private readonly capsLen: number; // indices of the caps (first in the index)
+  private readonly colLen: number; // indices per strip column
+  private topoVersion = -1;
+  private cutSig = "";
 
   constructor(private readonly sim: PeelSim, material: THREE.Material, private readonly fruitR: number) {
     this.L = (sim.n - 1) * SUB + 1;
@@ -103,10 +113,6 @@ export class PeelMesh {
     this.nrm = new Float32Array(nv * 3);
     this.jag = [new Float32Array(this.L), new Float32Array(this.L)];
     this.colU = new Float32Array(this.L);
-    for (let j = 0; j < this.L; j++) {
-      const i = Math.min(Math.floor(j / SUB), sim.n - 2), t = j / SUB - i;
-      this.colU[j] = sim.nodeU[i] * (1 - t) + sim.nodeU[i + 1] * t;
-    }
     this.uniforms = (material.userData as { peel?: PeelMesh["uniforms"] }).peel;
 
     // orientation, from the rest particles (fruit space, centred, in fruit radii)
@@ -115,7 +121,7 @@ export class PeelMesh {
     this.unit = 1 / fruitR;
     this.edges = false;
     this.build(this.restC);
-    const mid = this.vOuter(this.L >> 1, K >> 1) * 3;
+    const Lm = this.cols() >> 1, mid = this.vOuter(Lm, K >> 1) * 3;
     for (let c = 0; c < 2; c++) {
       const o = this.vCap(c, 0, 0) * 3; // cap centre: its normal must point away from the fruit
       this.capSign[c] = this.restC[sim.cap[c] * 3 + 1] * this.nrm[o + 1] >= 0 ? 1 : -1;
@@ -149,35 +155,27 @@ export class PeelMesh {
       }
     }
 
-    // triangles, wound so the geometric normal agrees with the shading normal
-    const idx: number[] = [];
-    const quad = (a: number, b: number, c: number, d: number) => {
-      // corners: a(j,s) b(j+1,s) c(j,s+1) d(j+1,s+1)
+    // triangles, wound so the geometric normal agrees with the shading normal: per cap triangle, and for the strip
+    // once per kind of quad (outer, inner, each edge wall), from one in the middle (they all run the same way)
+    const flipOf = (a: number, b: number, c: number) => {
       const ga = a * 3, gb = b * 3, gc = c * 3;
       const ux = wind[gb] - wind[ga], uy = wind[gb + 1] - wind[ga + 1], uz = wind[gb + 2] - wind[ga + 2];
       const vx = wind[gc] - wind[ga], vy = wind[gc + 1] - wind[ga + 1], vz = wind[gc + 2] - wind[ga + 2];
       const cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
-      const flip = cx * this.nrm[ga] + cy * this.nrm[ga + 1] + cz * this.nrm[ga + 2] < 0;
+      return cx * this.nrm[ga] + cy * this.nrm[ga + 1] + cz * this.nrm[ga + 2] < 0;
+    };
+    const idx: number[] = [];
+    const quad = (a: number, b: number, c: number, d: number, flip = flipOf(a, b, c)) => {
+      // corners: a(j,s) b(j+1,s) c(j,s+1) d(j+1,s+1)
       if (flip) idx.push(a, d, b, a, c, d);
       else idx.push(a, b, d, a, d, c);
     };
-    for (let j = 0; j < this.L - 1; j++) {
-      for (let k = 0; k < K - 1; k++) {
-        quad(this.vOuter(j, k), this.vOuter(j + 1, k), this.vOuter(j, k + 1), this.vOuter(j + 1, k + 1));
-        quad(this.vInner(j, k), this.vInner(j + 1, k), this.vInner(j, k + 1), this.vInner(j + 1, k + 1));
-      }
-      for (let e = 0; e < 2; e++) quad(this.vWall(e, j, 0), this.vWall(e, j + 1, 0), this.vWall(e, j, 1), this.vWall(e, j + 1, 1));
-    }
     for (let c = 0; c < 2; c++) {
       for (let f = 0; f < 2; f++)
         for (let m = 0; m < CAP_M; m++) {
           const m1 = m + 1, cv = (q: number) => this.vCap(c, f, q);
           const tri = (a: number, b: number, d: number) => {
-            const ga = a * 3, gb = b * 3, gd = d * 3;
-            const ux = wind[gb] - wind[ga], uy = wind[gb + 1] - wind[ga + 1], uz = wind[gb + 2] - wind[ga + 2];
-            const vx = wind[gd] - wind[ga], vy = wind[gd + 1] - wind[ga + 1], vz = wind[gd + 2] - wind[ga + 2];
-            const cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
-            if (cx * this.nrm[ga] + cy * this.nrm[ga + 1] + cz * this.nrm[ga + 2] < 0) idx.push(a, d, b);
+            if (flipOf(a, b, d)) idx.push(a, d, b);
             else idx.push(a, b, d);
           };
           tri(cv(0), cv(1 + m), cv(1 + m1)); // centre fan to the inner ring
@@ -186,6 +184,19 @@ export class PeelMesh {
       for (let m = 0; m < CAP_M; m++)
         quad(this.vCapWall(c, m, 0), this.vCapWall(c, m + 1, 0), this.vCapWall(c, m, 1), this.vCapWall(c, m + 1, 1));
     }
+    this.capsLen = idx.length;
+    const fO = flipOf(this.vOuter(Lm, K >> 1), this.vOuter(Lm + 1, K >> 1), this.vOuter(Lm, (K >> 1) + 1));
+    const fI = flipOf(this.vInner(Lm, K >> 1), this.vInner(Lm + 1, K >> 1), this.vInner(Lm, (K >> 1) + 1));
+    const fW = [0, 1].map((e) => flipOf(this.vWall(e, Lm, 0), this.vWall(e, Lm + 1, 0), this.vWall(e, Lm, 1)));
+    for (let j = 0; j < this.L - 1; j++) {
+      for (let k = 0; k < K - 1; k++) {
+        quad(this.vOuter(j, k), this.vOuter(j + 1, k), this.vOuter(j, k + 1), this.vOuter(j + 1, k + 1), fO);
+        quad(this.vInner(j, k), this.vInner(j + 1, k), this.vInner(j, k + 1), this.vInner(j + 1, k + 1), fI);
+      }
+      for (let e = 0; e < 2; e++) quad(this.vWall(e, j, 0), this.vWall(e, j + 1, 0), this.vWall(e, j, 1), this.vWall(e, j + 1, 1), fW[e]);
+    }
+    this.colLen = (idx.length - this.capsLen) / (this.L - 1);
+    this.pristine = Uint32Array.from(idx);
 
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage));
@@ -195,11 +206,35 @@ export class PeelMesh {
     geo.setAttribute("aRest", this.aRest);
     geo.setAttribute("aInfo", new THREE.BufferAttribute(aInfo, 2));
     geo.setAttribute("aEdge", this.aEdge);
-    geo.setIndex(idx);
+    this.index = new THREE.BufferAttribute(this.pristine.slice(), 1);
+    geo.setIndex(this.index);
     this.mesh = new THREE.Mesh(geo, material);
     this.mesh.frustumCulled = false;
     this.mesh.castShadow = true;
     this.update();
+  }
+
+  /** Columns in use (the strip ends at the simulation's last active node). */
+  private cols(): number {
+    return (this.sim.nEnd - 1) * SUB + 1;
+  }
+
+  /** Draw only the strip in use, and leave out the node spans where the peel broke. */
+  private refreshTopology(): void {
+    const sim = this.sim, idx = this.index.array as Uint32Array;
+    let sig = "";
+    for (let c = 1; c < sim.nEnd; c++) if (sim.cut[c]) sig += c + ",";
+    if (sig !== this.cutSig) {
+      this.cutSig = sig;
+      idx.set(this.pristine);
+      for (let c = 1; c < sim.nEnd; c++) {
+        if (!sim.cut[c]) continue;
+        const a = this.capsLen + (c - 1) * SUB * this.colLen;
+        idx.fill(0, a, a + SUB * this.colLen);
+      }
+      this.index.needsUpdate = true;
+    }
+    this.mesh.geometry.setDrawRange(0, this.capsLen + (this.cols() - 1) * this.colLen);
   }
 
   private vOuter(j: number, k: number) {
@@ -230,7 +265,11 @@ export class PeelMesh {
 
   /** The tear line moved (or the peel was rewrapped): new edge noise, rest coordinates and edge distances. */
   private refreshRest(): void {
-    const sim = this.sim, R = this.fruitR, T = sim.p.turns, L = this.L;
+    const sim = this.sim, R = this.fruitR, T = sim.tEnd, L = this.cols();
+    for (let j = 0; j < L; j++) {
+      const i = Math.min(Math.floor(j / SUB), sim.nEnd - 2), t = j / SUB - i;
+      this.colU[j] = sim.nodeU[i] * (1 - t) + sim.nodeU[i + 1] * t;
+    }
     this.fillRestC();
     this.unit = 1 / R;
     this.edges = false;
@@ -298,6 +337,10 @@ export class PeelMesh {
 
   /** Rebuild positions and normals from the simulation. */
   update(): void {
+    if (this.topoVersion !== this.sim.topoVersion) {
+      this.topoVersion = this.sim.topoVersion;
+      this.refreshTopology();
+    }
     if (this.tearVersion !== this.sim.tearVersion) {
       this.tearVersion = this.sim.tearVersion;
       this.refreshRest();
@@ -321,8 +364,8 @@ export class PeelMesh {
    */
   private attachedNormals(): void {
     const sim = this.sim, pos = this.pos, nrm = this.nrm, cy = sim.shape.cy + sim.lift, eps = 0.01;
-    const j0 = Math.max(0, sim.front * SUB);
-    for (let j = j0; j < this.L; j++) {
+    const j0 = Math.max(0, sim.front * SUB), L = this.cols();
+    for (let j = j0; j < L; j++) {
       const wgt = sim.front === 0 ? 1 : Math.min(1, (j / SUB - sim.front) / 2.5);
       if (wgt <= 0) continue;
       for (let k = 0; k < K; k++) {
@@ -355,12 +398,12 @@ export class PeelMesh {
   }
 
   private build(src: Float32Array, thick = 0): void {
-    const n = this.sim.n, L = this.L, rows = this.rows;
-    // 1) along: Catmull-Rom through the nodes, per row
+    const sim = this.sim, n = sim.nEnd, L = this.cols(), rows = this.rows, segA = sim.segA, segB = sim.segB;
+    // 1) along: Catmull-Rom through the nodes, per row (each piece on its own)
     for (let a = 0; a < PEEL_ROWS; a++) {
       const R = rows[a];
       for (let i = 0; i < n - 1; i++) {
-        const i0 = Math.max(i - 1, 0), i3 = Math.min(i + 2, n - 1);
+        const i0 = Math.max(i - 1, segA[i]), i3 = Math.max(i + 1, Math.min(i + 2, segB[i] - 1));
         const p0 = (i0 * PEEL_ROWS + a) * 3, p1 = (i * PEEL_ROWS + a) * 3, p2 = ((i + 1) * PEEL_ROWS + a) * 3, p3 = (i3 * PEEL_ROWS + a) * 3;
         for (let s = 0; s < SUB; s++) {
           const t = s / SUB, t2 = t * t, t3 = t2 * t, o = (i * SUB + s) * 3;
@@ -379,7 +422,9 @@ export class PeelMesh {
     const R1 = rows[MIDROW], pos = this.pos, nrm = this.nrm, h = thick / 2, sg = this.sign, unit = this.unit;
     const [jagUp, jagLo] = this.jag, edges = this.edges;
     for (let j = 0; j < L; j++) {
-      const jm = Math.max(j - 1, 0) * 3, jp = Math.min(j + 1, L - 1) * 3, o = j * 3;
+      // along tangent, within the piece
+      const i = Math.min(Math.floor(j / SUB), n - 1), lo = segA[i] * SUB, hi = Math.max((segB[i] - 1) * SUB, j);
+      const jm = Math.max(j - 1, lo, 0) * 3, jp = Math.min(j + 1, hi, L - 1) * 3, o = j * 3;
       const tux = R1[jp] - R1[jm], tuy = R1[jp + 1] - R1[jm + 1], tuz = R1[jp + 2] - R1[jm + 2];
       for (let k = 0; k < K; k++) {
         const cw = CW[k], cd = CD[k];
