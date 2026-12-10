@@ -99,6 +99,8 @@ export class PeelSim {
   private readonly tri: Int32Array; // collision triangles over the peel (3 particle indices each)
   private readonly triNode: Int32Array; // strip node of each triangle (caps: -1 / n)
   private readonly Pprev: Float32Array; // positions at the start of the substep (for the side test)
+  private readonly slack: Uint8Array; // substeps a particle may pass through the peel (it is far from its shape)
+  private readonly slackCool: Uint16Array; // substeps before it may do that again (a wedged piece must not buzz)
   private readonly tHead = new Int32Array(8192); // triangle spatial hash
   private readonly eTri: Int32Array;
   private readonly eNext: Int32Array;
@@ -184,6 +186,8 @@ export class PeelSim {
     this.eTri = new Int32Array(TN.length * 16);
     this.eNext = new Int32Array(TN.length * 16);
     this.Pprev = new Float32Array(this.np * 3);
+    this.slack = new Uint8Array(this.np);
+    this.slackCool = new Uint16Array(this.np);
     this.reset(false);
   }
 
@@ -456,6 +460,10 @@ export class PeelSim {
     for (let s = 0; s < substeps; s++) {
       this.Pprev.set(P);
       for (let k = 0; k < this.np; k++) {
+        if (this.slack[k] > 0) this.slack[k]--;
+        if (this.slackCool[k] > 0) this.slackCool[k]--;
+      }
+      for (let k = 0; k < this.np; k++) {
         if (w[k] === 0 || k === gi) continue;
         const j = k * 3;
         const vx = (P[j] - Q[j]) * damp, vy = (P[j + 1] - Q[j + 1]) * damp, vz = (P[j + 2] - Q[j + 2]) * damp;
@@ -470,7 +478,7 @@ export class PeelSim {
         // the grabbed particle follows the pointer (capped per substep so the strip is not torn through itself)
         const j = gi * 3, t = this.grabTarget;
         let dx = t.x - P[j], dy = t.y - P[j + 1], dz = t.z - P[j + 2];
-        const d = Math.hypot(dx, dy, dz), cap = 0.04;
+        const d = Math.hypot(dx, dy, dz), cap = 0.02; // ~7 units/s: the peel can follow, a flick still works
         if (d > cap) {
           dx *= cap / d;
           dy *= cap / d;
@@ -587,6 +595,10 @@ export class PeelSim {
     for (let k = 0; k < this.np; k++) {
       if (cnt[k] === 0) continue;
       const j = k * 3, f = alpha / cnt[k];
+      // far from where its shape wants it (tangled after a violent move): let it pass through the peel for a few
+      // substeps, so the shape can untangle instead of fighting the collision for ever
+      const dev = Math.hypot(acc[j], acc[j + 1], acc[j + 2]) / cnt[k];
+      if (dev > 1.5 * this.p.thick && this.slackCool[k] === 0) { this.slack[k] = 10; this.slackCool[k] = 600; }
       P[j] += acc[j] * f;
       P[j + 1] += acc[j + 1] * f;
       P[j + 2] += acc[j + 2] * f;
@@ -776,12 +788,13 @@ export class PeelSim {
           }
     }
     for (let k = 0; k < this.np; k++) {
-      if (w[k] === 0) continue;
+      if (w[k] === 0 || this.slack[k] > 0) continue;
       const jk = k * 3, nk = this.partNode[k], wp = k === gi ? 0 : 1;
       let budget = 96; // bounded work per particle, even if the peel is bunched up in one spot
       for (let e = head[hash(cell(P[jk]), cell(P[jk + 1]), cell(P[jk + 2]))]; e !== -1 && budget-- > 0; e = eNext[e]) {
         const t = eTri[e], a = T[3 * t], b = T[3 * t + 1], c = T[3 * t + 2];
         if (a === k || b === k || c === k || Math.abs(this.triNode[t] - nk) <= 3) continue;
+        if (this.slack[a] > 0 || this.slack[b] > 0 || this.slack[c] > 0) continue;
         const ja = a * 3, jb = b * 3, jc = c * 3;
         // current plane
         const ux = P[jb] - P[ja], uy = P[jb + 1] - P[ja + 1], uz = P[jb + 2] - P[ja + 2];
