@@ -33,12 +33,13 @@ export interface PeelParams {
   gravity: number;
 }
 
-const ROWS = 3;
+const ROWS = 5; // particle rows across the strip
+const MID = (ROWS - 1) >> 1;
 const TAU = Math.PI * 2;
 export const CAP_M = 16; // segments per cap ring; each ring has CAP_M + 1 particles (both ends of the step)
 const CAP_N = 3 + 2 * CAP_M; // centre + two rings
 const CAP_FRAC = 0.45; // cap radius at the start of the strip, as a fraction of the band height
-const BRACE = 3; // every particle is braced to all particles up to this many nodes away
+const BRACE = 5; // every particle is braced to particles up to this many nodes away (all of them for the nearest two)
 const TEAR_RES = 240; // tear-line samples per turn
 const TEAR_MAX = 0.75; // max drift of the tear line from the plain spiral, as a fraction of the band height
 
@@ -135,7 +136,8 @@ export class PeelSim {
         for (let a = 0; a < ROWS; a++)
           for (let b = 0; b < ROWS; b++) {
             if (d === 0 && b <= a) continue;
-            pair(i * ROWS + a, (i + d) * ROWS + b, d <= 1 ? 1 : d === 2 ? 0.85 : 0.6);
+            if (d > 2 && (a % 2 || b % 2)) continue; // long braces: every other row is enough
+            pair(i * ROWS + a, (i + d) * ROWS + b, [1, 1, 0.95, 0.85, 0.75, 0.65][d]);
           }
     for (let c = 0; c < 2; c++) {
       const c0 = this.cap[c], end = c === 0 ? 0 : this.n - 1, next = c === 0 ? 1 : this.n - 2;
@@ -329,12 +331,12 @@ export class PeelSim {
       const D = this.delta, step = Math.max(this.nodeArc[1] - this.nodeArc[0], 1e-6) / 0.04; // ~1 per node at the default spacing
       // the strip's width is what the hand controls: relative to the line above this node (the previous turn's
       // tear), the new line goes lower for a wider strip or higher for a narrower one; a slow random wander on top
-      this.wanderW += -this.wanderW * 0.06 * step + (this.rand() - 0.5) * 0.14 * Math.sqrt(step);
+      this.wanderW += -this.wanderW * 0.06 * step + (this.rand() - 0.5) * 0.2 * Math.sqrt(step);
       const above = u >= 1 ? this.tearAt(u) : 0;
-      const widen = Math.max(-0.45, Math.min(0.6, this.steer * 0.42 + this.wanderW));
+      const widen = Math.max(-0.4, Math.min(0.5, this.steer * 0.34 + this.wanderW));
       let next = this.tearPrev + Math.max(-0.05 * D * step, Math.min(0.05 * D * step, above + widen * D - this.tearPrev));
       // the line may drift, but has to come back to meet the caps
-      const lim = TEAR_MAX * D * Math.max(0, Math.min(1, (b1 - 1) / 0.3, (T - b1) / 1.5));
+      const lim = TEAR_MAX * D * Math.max(0, Math.min(1, (b1 - 1) / 0.3, (T - b1) / Math.min(1.5, 0.35 * T)));
       next = Math.max(-lim, Math.min(lim, next));
       // write the line from the previous node to this one (blend into the seeded wander ahead)
       const i0 = Math.max(0, Math.floor(b0 * TEAR_RES)), i1 = Math.min(this.tear.length - 1, Math.ceil(b1 * TEAR_RES));
@@ -352,15 +354,15 @@ export class PeelSim {
       // move the particles on this line: the lower half of this node and of the attached nodes just ahead (the
       // blended stretch), and the upper half of the next turn below them
       const touched: number[] = [];
-      for (let j = i; j < this.n && this.nodeU[j] <= u + 0.17; j++) touched.push(j * ROWS + 1, j * ROWS + 2);
-      for (let j = this.nodeAt(b0 - 0.02); j < this.n && this.nodeU[j] <= b1 + 0.17; j++) touched.push(j * ROWS, j * ROWS + 1);
+      for (let j = i; j < this.n && this.nodeU[j] <= u + 0.17; j++) for (let a = 1; a < ROWS; a++) touched.push(j * ROWS + a);
+      for (let j = this.nodeAt(b0 - 0.02); j < this.n && this.nodeU[j] <= b1 + 0.17; j++) for (let a = 0; a < ROWS - 1; a++) touched.push(j * ROWS + a);
       for (const k of touched) this.placeRest(k);
       for (const k of touched) for (let e = this.adjStart[k]; e < this.adjStart[k + 1]; e++) this.restLength(this.adj[e]);
       this.tearVersion++;
       this.pinAll();
     }
     const c = Math.cos(this.angle), s = Math.sin(this.angle);
-    const parts: number[] = [i * ROWS, i * ROWS + 1, i * ROWS + 2];
+    const parts: number[] = Array.from({ length: ROWS }, (_, a) => i * ROWS + a);
     if (i === 0) for (let q = 0; q < CAP_N; q++) parts.push(this.cap[0] + q);
     if (i === this.n - 1) for (let q = 0; q < CAP_N; q++) parts.push(this.cap[1] + q);
     for (const k of parts) {
@@ -374,9 +376,9 @@ export class PeelSim {
   }
 
   /** How far the last peeled node has been pulled off its place on the fruit, in node spacings. */
-  frontLift(): number {
-    if (this.front === 0 || this.front >= this.n) return 0;
-    const j = ((this.front - 1) * ROWS + 1) * 3, tmp = new Float32Array(3);
+  frontLift(back = 1): number {
+    if (this.front < back || this.front >= this.n) return 0;
+    const j = ((this.front - back) * ROWS + MID) * 3, tmp = new Float32Array(3);
     this.toWorld(this.rest[j], this.rest[j + 1], this.rest[j + 2], tmp, 0);
     return Math.hypot(this.P[j] - tmp[0], this.P[j + 1] - tmp[1], this.P[j + 2] - tmp[2]) / this.p.spacing;
   }
@@ -400,7 +402,7 @@ export class PeelSim {
    */
   pullSlope(): number {
     if (this.front === 0 || this.front >= this.n) return NaN;
-    const f = (this.front * ROWS + 1) * 3, g = ((this.front - 1) * ROWS + 1) * 3, P = this.P;
+    const f = (this.front * ROWS + MID) * 3, g = ((this.front - 1) * ROWS + MID) * 3, P = this.P;
     const cy = this.shape.cy + this.lift;
     let nx = P[f], ny = P[f + 1] - cy, nz = P[f + 2];
     const nl = Math.hypot(nx, ny, nz) || 1;
@@ -421,7 +423,7 @@ export class PeelSim {
   /** World azimuth (about the fruit axis) of the last peeled node, or NaN if it is too close to the axis. */
   pullAzimuth(): number {
     if (this.front === 0) return NaN;
-    const j = ((this.front - 1) * ROWS + 1) * 3;
+    const j = ((this.front - 1) * ROWS + MID) * 3;
     const x = this.P[j], z = this.P[j + 2];
     return Math.hypot(x, z) < 0.05 ? NaN : Math.atan2(z, x);
   }
@@ -434,7 +436,7 @@ export class PeelSim {
   // ---- simulation ----
   step(dt: number, substeps = 8, iterations = 3): void {
     this.pinAll();
-    const sdt = dt / substeps, g = this.p.gravity * sdt * sdt, damp = Math.exp(-3.2 * sdt);
+    const sdt = dt / substeps, g = this.p.gravity * sdt * sdt, damp = Math.exp(-3.6 * sdt);
     const P = this.P, Q = this.Q, w = this.w, V = this.V;
     const gi = this.grabbed;
     for (let s = 0; s < substeps; s++) {
@@ -557,7 +559,7 @@ export class PeelSim {
   /** Keep layers of the coiled peel from passing through each other (particle spheres, spatial hash). */
   private selfCollide(): void {
     const P = this.P, w = this.w, head = this.hashHead, next = this.hashNext;
-    const r = this.p.thick * 0.8, cs = 2 * r, min2 = cs * cs, mask = head.length - 1;
+    const r = this.p.thick, cs = 2 * r, min2 = cs * cs, mask = head.length - 1;
     const cell = (v: number) => Math.floor(v / cs);
     const hash = (x: number, y: number, z: number) => ((x * 73856093) ^ (y * 19349663) ^ (z * 83492791)) & mask;
     head.fill(-1);

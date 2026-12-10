@@ -1,14 +1,44 @@
 import * as THREE from "three";
 import { CAP_M, PEEL_ROWS, PeelSim } from "./peel";
 
-const SUB = 4; // render samples per node segment (Catmull-Rom between nodes)
-const K = 5; // render samples across the strip (quadratic through the 3 particle rows)
+const SUB = 6; // render samples per node segment (Catmull-Rom between nodes)
+const KS = 2; // render samples per gap between particle rows
+const K = (PEEL_ROWS - 1) * KS + 1; // render samples across the strip (Catmull-Rom through the particle rows)
+const MIDROW = (PEEL_ROWS - 1) >> 1;
+/** Across-strip Catmull-Rom weights (and their derivatives) per sample, over the particle rows; the curve is
+ *  extended past the edge rows quadratically, so the curvature (and the shading) carries right to the edges. */
+const CW: Float32Array[] = [], CD: Float32Array[] = [];
+for (let k = 0; k < K; k++) {
+  const x = k / KS, r = Math.min(Math.floor(x), PEEL_ROWS - 2), t = x - r, t2 = t * t, t3 = t2 * t;
+  const w = new Float32Array(PEEL_ROWS), d = new Float32Array(PEEL_ROWS);
+  const b = [0.5 * (-t + 2 * t2 - t3), 0.5 * (2 - 5 * t2 + 3 * t3), 0.5 * (t + 4 * t2 - 3 * t3), 0.5 * (-t2 + t3)];
+  const db = [0.5 * (-1 + 4 * t - 3 * t2), 0.5 * (-10 * t + 9 * t2), 0.5 * (1 + 8 * t - 9 * t2), 0.5 * (-2 * t + 3 * t2)];
+  for (let q = 0; q < 4; q++) {
+    const idx = r - 1 + q;
+    const add = (arr: Float32Array, v: number) => {
+      if (idx < 0) {
+        arr[0] += 3 * v;
+        arr[1] -= 3 * v;
+        arr[2] += v;
+      } else if (idx >= PEEL_ROWS) {
+        arr[PEEL_ROWS - 1] += 3 * v;
+        arr[PEEL_ROWS - 2] -= 3 * v;
+        arr[PEEL_ROWS - 3] += v;
+      } else arr[idx] += v;
+    };
+    add(w, b[q]);
+    add(d, db[q]);
+  }
+  CW.push(w);
+  CD.push(d);
+}
 const CAP_N = 3 + 2 * CAP_M;
 const CAP_V = 2 * CAP_N + 2 * (CAP_M + 1); // per cap: outer + inner surface (centre, 2 rings) and the rim wall
 const MARGIN = 0.0025; // strips overlap a hair along the tear lines, so the intact fruit shows no cracks
 const JAG = [
-  [0.11, 0.0075],
-  [0.045, 0.0035],
+  [0.16, 0.013],
+  [0.06, 0.006],
+  [0.024, 0.0022],
 ]; // [wavelength, amplitude] of the ragged tear line (world units)
 
 /** Smooth 3D value noise in [-1, 1]. */
@@ -278,9 +308,50 @@ export class PeelMesh {
       this.uniforms.uStarted.value = s.front > 0 ? 1 : 0;
     }
     this.build(this.sim.P, this.sim.p.thick);
+    this.attachedNormals();
     const g = this.mesh.geometry;
     g.attributes.position.needsUpdate = true;
     g.attributes.normal.needsUpdate = true;
+  }
+
+  /**
+   * Where the rind still sits on the fruit, shade it with the fruit's own surface normal (a surface of revolution
+   * r(theta)) instead of each strip's interpolated one, so neighbouring strips match exactly and the intact fruit
+   * shows no seams. Blends back to the strip's normal over the last nodes before the peel front.
+   */
+  private attachedNormals(): void {
+    const sim = this.sim, pos = this.pos, nrm = this.nrm, cy = sim.shape.cy + sim.lift, eps = 0.01;
+    const j0 = Math.max(0, sim.front * SUB);
+    for (let j = j0; j < this.L; j++) {
+      const wgt = sim.front === 0 ? 1 : Math.min(1, (j / SUB - sim.front) / 2.5);
+      if (wgt <= 0) continue;
+      for (let k = 0; k < K; k++) {
+        const io = this.vOuter(j, k) * 3, ii = this.vInner(j, k) * 3;
+        const x = (pos[io] + pos[ii]) / 2, y = (pos[io + 1] + pos[ii + 1]) / 2 - cy, z = (pos[io + 2] + pos[ii + 2]) / 2;
+        const d = Math.hypot(x, y, z), hz = Math.hypot(x, z);
+        if (d < 1e-6 || hz < 1e-6) continue;
+        const th = Math.acos(Math.max(-1, Math.min(1, y / d))), ct = Math.cos(th), st = Math.sin(th);
+        const dr = (sim.shape.rFlesh(th + eps) - sim.shape.rFlesh(th - eps)) / (2 * eps) / d;
+        const hx = x / hz, hzz = z / hz;
+        // e_r - (r'/r) e_theta
+        let nx = st * hx - dr * ct * hx, ny = ct + dr * st, nz = st * hzz - dr * ct * hzz;
+        const nl = Math.hypot(nx, ny, nz);
+        nx = nx / nl;
+        ny = ny / nl;
+        nz = nz / nl;
+        let ox = nrm[io] + (nx - nrm[io]) * wgt, oy = nrm[io + 1] + (ny - nrm[io + 1]) * wgt, oz = nrm[io + 2] + (nz - nrm[io + 2]) * wgt;
+        const ol = Math.hypot(ox, oy, oz) || 1;
+        ox /= ol;
+        oy /= ol;
+        oz /= ol;
+        nrm[io] = ox;
+        nrm[io + 1] = oy;
+        nrm[io + 2] = oz;
+        nrm[ii] = -ox;
+        nrm[ii + 1] = -oy;
+        nrm[ii + 2] = -oz;
+      }
+    }
   }
 
   private build(src: Float32Array, thick = 0): void {
@@ -305,17 +376,27 @@ export class PeelMesh {
       R[o + 2] = src[last + 2];
     }
     // 2) across: quadratic through the rows; normal from the across tangent and the middle row's along tangent
-    const [R0, R1, R2] = rows, pos = this.pos, nrm = this.nrm, h = thick / 2, sg = this.sign, unit = this.unit;
+    const R1 = rows[MIDROW], pos = this.pos, nrm = this.nrm, h = thick / 2, sg = this.sign, unit = this.unit;
     const [jagUp, jagLo] = this.jag, edges = this.edges;
     for (let j = 0; j < L; j++) {
       const jm = Math.max(j - 1, 0) * 3, jp = Math.min(j + 1, L - 1) * 3, o = j * 3;
       const tux = R1[jp] - R1[jm], tuy = R1[jp + 1] - R1[jm + 1], tuz = R1[jp + 2] - R1[jm + 2];
       for (let k = 0; k < K; k++) {
-        const v = k / (K - 1);
-        const l0 = 2 * (v - 0.5) * (v - 1), l1 = -4 * v * (v - 1), l2 = 2 * v * (v - 0.5);
-        const d0 = 4 * v - 3, d1 = -8 * v + 4, d2 = 4 * v - 1;
-        let mx = l0 * R0[o] + l1 * R1[o] + l2 * R2[o], my = l0 * R0[o + 1] + l1 * R1[o + 1] + l2 * R2[o + 1], mz = l0 * R0[o + 2] + l1 * R1[o + 2] + l2 * R2[o + 2];
-        const tvx = d0 * R0[o] + d1 * R1[o] + d2 * R2[o], tvy = d0 * R0[o + 1] + d1 * R1[o + 1] + d2 * R2[o + 1], tvz = d0 * R0[o + 2] + d1 * R1[o + 2] + d2 * R2[o + 2];
+        const cw = CW[k], cd = CD[k];
+        let mx = 0, my = 0, mz = 0, tvx = 0, tvy = 0, tvz = 0;
+        for (let a = 0; a < PEEL_ROWS; a++) {
+          const R = rows[a], wa = cw[a], da = cd[a];
+          if (wa !== 0) {
+            mx += wa * R[o];
+            my += wa * R[o + 1];
+            mz += wa * R[o + 2];
+          }
+          if (da !== 0) {
+            tvx += da * R[o];
+            tvy += da * R[o + 1];
+            tvz += da * R[o + 2];
+          }
+        }
         let nx = tvy * tuz - tvz * tuy, ny = tvz * tux - tvx * tuz, nz = tvx * tuy - tvy * tux;
         const nl = Math.hypot(nx, ny, nz) || 1;
         nx = (nx / nl) * sg;

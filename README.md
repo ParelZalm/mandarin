@@ -23,4 +23,4 @@ npm run dev      # opens /play/
 npm run build    # -> dist/ (deployed to GitHub Pages by .github/workflows/pages.yml)
 ```
 
-Review hooks on the play page: `#auto` starts the auto-peel, `#pull` runs a scripted pull, `#ff=N` fast-forwards N frames and `#freeze` stops there, `#dbg` colours the peel by surface (outer red, inner green, edges blue).
+Review hooks on the play page: `#auto` starts the auto-peel, `#pull` runs a scripted pull, `#ff=N` fast-forwards N frames and `#freeze` stops there, `#dbg` colours the peel by surface (outer red, inner green, edges blue), `#turns=N` sets the spiral turns (default 3) and `#run=X` how far the tear runs ahead of a pull (default 1).

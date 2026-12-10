@@ -47,6 +47,7 @@ let angVel = 0;
 let groundY = 0;
 const PEEL_AZ = Math.atan2(CDIR.z, CDIR.x) - 0.75; // where the auto peel comes off: towards the viewer, a little left
 let autoArc = 0;
+let runCredit = 0; // tear run-ahead while pulling
 let benchMs = 0; // review: average simulation cost per frame over a fast-forward (#bench)
 
 const ui = {
@@ -88,7 +89,7 @@ async function init() {
   groundY = box.min.y;
   const shape = measureShape(meshes, (box.min.y + box.max.y) / 2);
 
-  sim = new PeelSim(shape, { turns: 6, spacing: 0.04, thick: 0.02, gap: 0.004, gravity: hashNum("g", 30) });
+  sim = new PeelSim(shape, { turns: hashNum("turns", 3), spacing: 0.04, thick: 0.02, gap: 0.004, gravity: hashNum("g", 30) });
   liftRest = sim.p.gap + sim.p.thick; // the rind lifts the fruit off the ground by its thickness
   sim.lift = liftRest;
   sim.groundY = groundY;
@@ -189,12 +190,19 @@ function tick(dt: number) {
   } else if (sim.grabbed >= 0 && !sim.done) {
     // pulling: the fruit turns to face the pull (like unrolling a spool) and the strip tears off when lifted far enough
     const az = sim.pullAzimuth();
-    if (!Number.isNaN(az)) spinTowards(sim.nodePhi(sim.front) - az, 8, dt, 4);
+    if (!Number.isNaN(az)) spinTowards(sim.nodePhi(sim.front) - az, 16, dt, 9);
     // the tear follows the hand: pulling down the fruit makes it dive (wider strip), pulling up makes it climb
     const slope = sim.pullSlope();
     sim.steer = Number.isNaN(slope) ? 0 : Math.max(-1, Math.min(1, slope * 1.8));
-    for (let guard = 0; guard < 3 && (sim.frontStrain() > 0.05 || sim.frontLift() > 1.1); guard++) sim.detachNext(0.1);
+    // once it goes, the tear runs ahead of the pull (about one extra node per node pulled off), so three good
+    // strokes take the whole peel off
+    for (let guard = 0; guard < 5 && !sim.done && (sim.frontStrain() > 0.03 || sim.frontLift() > 0.8); guard++) {
+      sim.detachNext(0.1);
+      runCredit += hashNum("run", 1);
+      for (; runCredit >= 1 && !sim.done; runCredit--) sim.detachNext(0.3);
+    }
   } else {
+    runCredit = 0;
     sim.steer = 0;
     angVel *= Math.exp(-3 * dt);
   }
