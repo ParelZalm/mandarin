@@ -2,9 +2,7 @@
 
 A portfolio built around a peeled mandarin rendered in WebGL (three.js). Each segment is a project: hover a segment to preview it, click it to slide the segment out with the project in the background, and follow **View project** to the detail page.
 
-**Play** (`/play/`) is a separate toy: peel the mandarin in one continuous spiral. Click to let the peel unwind by itself, or grab the stem cap and pull. The fruit turns with your pull and the strip tears off along the spiral cut.
-
-Peeling by hand is a small game. The slower and steadier you pull, the narrower the strip tears. A narrower strip makes more turns, so the peel gets longer (up to about twice as long). A narrow strip is weak, though: speed up while it is still narrow and the risk meter fills, and at full the peel snaps off at the fruit (grab the torn edge to go on). Flinging the loose peel about too wildly breaks it at the hand. The score is the longest piece in centimetres. The best score is kept in the browser. The auto peel does not score.
+**Play** (`/play/`) is a separate toy: tap the mandarin and it peels itself in one continuous spiral. An unseen hand lifts the stem cap and walks off to the left. The fruit turns to unroll the strip, which tears off along the spiral cut. Once the rind is off, the peel is dragged out of the picture and disappears. **Rewrap** starts again.
 
 ## Structure
 
@@ -15,8 +13,8 @@ Peeling by hand is a small game. The slower and steadier you pull, the narrower 
   - `peel.ts` simulates the peel as a ribbon of particles (position-based dynamics);
   - `peelMesh.ts` turns the particles into a solid strip;
   - `materials.ts` has the photo-lit fruit and the procedural rind;
-  - `game.ts` has the care / risk / score rules;
-  - `main.ts` sets up the scene and the interaction.
+  - `auto.ts` is the auto peel: the hand's path, the fruit's turning and the pace of the tear;
+  - `main.ts` sets up the scene, starts the peel on a tap and removes the peel once it has left the picture.
 
 ## Develop
 
@@ -26,4 +24,4 @@ npm run dev      # opens /play/
 npm run build    # -> dist/ (deployed to GitHub Pages by .github/workflows/pages.yml)
 ```
 
-Review hooks on the play page: `#auto` starts the auto-peel, `#pull` runs a scripted pull, `#ff=N` fast-forwards N frames and `#freeze` stops there, `#dbg` colours the peel by surface (outer red, inner green, edges blue), `#turns=N` sets the spiral turns (default 3) and `#run=X` how far the tear runs ahead of a pull (default 0.25).
+Review hooks on the play page: `#auto` starts the peel, `#ff=N` fast-forwards N frames and `#freeze` stops there, `#dbg` colours the peel by surface (outer red, inner green, edges blue), `#turns=N` sets the spiral turns (default 3) and `#speed=X` the hand's walking pace (default 1).

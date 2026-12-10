@@ -1,13 +1,13 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { loadFruitTextures, pithMaterial, rindMaterial, segmentMaterial } from "./materials";
-import { PeelGame } from "./game";
+import { AutoPeeler } from "./auto";
 import { FruitShape, PEEL_ROWS, PeelSim } from "./peel";
 import { PeelMesh } from "./peelMesh";
 
-/* Play: peel the mandarin in one continuous spiral. Click to let it unwind by itself, or grab and pull. Peel by
-   hand for a score: the slower and steadier, the narrower the strip and the longer the peel; hurry while it is
-   narrow (or fling the loose peel about) and it snaps. The longest piece counts. */
+/* Play: tap the mandarin and it peels itself in one continuous spiral. An unseen hand lifts the stem cap and walks
+   off to the left; the fruit turns to unroll the strip, and once the rind is off the peel is dragged out of the
+   picture and disappears. Rewrap starts again. */
 
 const ASSETS = new URL("../assets/", location.href).href;
 const S = 10; // model is in metres; scene units = decimetres (same as the portfolio)
@@ -41,46 +41,17 @@ const fruit = new THREE.Group(); // turned by the peel (angle) and lifted by the
 scene.add(fruit);
 
 /* ---------- state ---------- */
-type Mode = "intact" | "auto" | "manual" | "done";
+type Mode = "intact" | "peeling" | "gone";
 let mode: Mode = "intact";
 let sim: PeelSim;
 let peelMesh: PeelMesh;
 let liftRest = 0;
-let angVel = 0;
 let groundY = 0;
-const PEEL_AZ = Math.atan2(CDIR.z, CDIR.x) - 0.75; // where the auto peel comes off: towards the viewer, a little left
-let autoArc = 0;
-let runCredit = 0; // tear run-ahead while pulling
+const peeler = new AutoPeeler();
 let benchMs = 0; // review: average simulation cost per frame over a fast-forward (#bench)
-const game = new PeelGame();
-let banked = false; // the score of this peel has been settled
-let flash = { text: "", until: 0 };
-const BEST_KEY = "mandarin-play-best-cm";
-function loadBest(): number {
-  try {
-    return +(localStorage.getItem(BEST_KEY) ?? 0) || 0;
-  } catch {
-    return 0;
-  }
-}
-function saveBest(cm: number) {
-  try {
-    localStorage.setItem(BEST_KEY, String(Math.round(cm)));
-  } catch {
-    /* private mode: the best only lasts this visit */
-  }
-}
-let best = loadBest();
 
 const ui = {
   hint: document.getElementById("hint")!,
-  hud: document.getElementById("hud")!,
-  len: document.getElementById("len")!,
-  best: document.getElementById("best")!,
-  care: document.getElementById("care")!,
-  risk: document.getElementById("risk")!,
-  riskRow: document.getElementById("riskrow")!,
-  flash: document.getElementById("flash")!,
   reset: document.getElementById("reset") as HTMLButtonElement,
   loading: document.getElementById("loading")!,
 };
@@ -122,9 +93,8 @@ async function init() {
   liftRest = sim.p.gap + sim.p.thick; // the rind lifts the fruit off the ground by its thickness
   sim.lift = liftRest;
   sim.groundY = groundY;
-  sim.snapLimit = 0.6;
+  sim.snapLimit = Infinity; // the auto peel comes off in one piece
   sim.reset();
-  game.reset(sim);
   peelMesh = new PeelMesh(sim, rindMaterial(tex), shape.rFlesh(Math.PI / 2));
   scene.add(peelMesh.mesh);
 
@@ -138,9 +108,8 @@ async function init() {
   resize();
   ui.loading.style.opacity = "0";
 
-  // review hooks: #auto starts the auto peel, #pull runs a scripted drag, #ff=N fast-forwards N frames, #freeze stops after that
+  // review hooks: #auto starts the peel, #ff=N fast-forwards N frames, #freeze stops after that
   if (hashFlag("auto")) startAuto();
-  if (hashFlag("pull")) demoPull = 0;
   const t0 = performance.now(), nff = hashNum("ff", 0);
   for (let i = 0; i < nff; i++) tick(1 / 60);
   if (hashFlag("bench") && nff) benchMs = (performance.now() - t0) / nff;
@@ -189,105 +158,45 @@ function contactShadow(R: number): THREE.Mesh {
   return m;
 }
 
-/* ---------- peel control ---------- */
-const wrap = (a: number) => a - Math.round(a / (Math.PI * 2)) * Math.PI * 2;
+/* ---------- the auto peel ---------- */
+const v3 = new THREE.Vector3();
 
 function startAuto() {
-  if (mode === "done") return;
-  game.scored = false; // the auto peel helped: no score for this one
-  sim.width = 1;
-  if (sim.front === 0) sim.detachNext();
-  mode = "auto";
-  autoArc = sim.nodeArc[sim.front] ?? 0;
+  if (!sim || mode !== "intact") return;
+  // the hand walks off towards the left of the picture: the camera's right axis, flattened and reversed
+  v3.setFromMatrixColumn(camera.matrixWorld, 0);
+  peeler.start(sim, -v3.x, -v3.z, hashNum("speed", 1));
+  mode = "peeling";
   document.body.classList.add("peeling");
 }
 
-/** Spin the fruit towards a target angle (critically damped spring with a speed limit). */
-function spinTowards(target: number, k: number, dt: number, vmax = 6) {
-  const c = 2 * Math.sqrt(k);
-  angVel += (k * wrap(target - sim.angle) - c * angVel) * dt;
-  angVel = Math.max(-vmax, Math.min(vmax, angVel));
+/** Is every bit of the peel out of the picture (with a margin for its shadow)? */
+function peelOffscreen(): boolean {
+  const P = sim.P, nodes = sim.nEnd * PEEL_ROWS;
+  for (let k = 0; k < sim.np; k++) {
+    if (k >= nodes && k < sim.cap[0]) continue; // spare nodes past the end of the strip
+    v3.set(P[k * 3], P[k * 3 + 1], P[k * 3 + 2]).project(camera);
+    if (Math.abs(v3.x) < 1.2 && Math.abs(v3.y) < 1.2) return false;
+  }
+  return true;
 }
 
 function tick(dt: number) {
-  if (demoPull >= 0) runDemoPull(dt);
-  if (mode === "auto" && !sim.done) {
-    // like a peeler: the fruit turns so the cut keeps facing PEEL_AZ, and the strip comes off at a steady pace
-    spinTowards(sim.nodePhi(sim.front) - PEEL_AZ, 60, dt);
-    autoArc = Math.min(autoArc + hashNum("speed", 0.85) * dt, sim.nodeArc[sim.front] + 0.08);
-    for (let guard = 0; guard < 6 && !sim.done; guard++) {
-      const lag = Math.abs(wrap(sim.nodePhi(sim.front) - sim.angle - PEEL_AZ));
-      if (autoArc < sim.nodeArc[sim.front] || lag > 0.45) break;
-      sim.detachNext(0.35);
-    }
-  } else if (sim.pullingFront()) {
-    // pulling: the fruit turns to face the pull (like unrolling a spool) and the strip tears off when lifted far enough
-    const az = sim.pullAzimuth();
-    if (!Number.isNaN(az)) spinTowards(sim.nodePhi(sim.front) - az, 16, dt, 9);
-    // the tear follows the hand: pulling down the fruit makes it dive (wider strip), pulling up makes it climb
-    const slope = sim.pullSlope();
-    sim.steer = Number.isNaN(slope) ? 0 : Math.max(-1, Math.min(1, slope * 1.8));
-    // once it goes, the tear runs a little ahead of the pull (a quarter node per node pulled off), so three good
-    // strokes take the whole peel off
-    for (let guard = 0; guard < 5 && !sim.done && (sim.frontStrain() > 0.03 || sim.frontLift() > 0.8); guard++) {
-      sim.detachNext(0.1);
-      runCredit += hashNum("run", 0.25);
-      for (; runCredit >= 1 && !sim.done; runCredit--) sim.detachNext(0.3);
-    }
-  } else {
-    runCredit = 0;
-    sim.steer = 0;
-    angVel *= Math.exp(-3 * dt);
-  }
-  sim.angle += angVel * dt;
-
-  const snapped = game.update(sim, dt, mode === "manual");
-  if (snapped) showFlash(snapped === "front" ? "Snapped! Grab the edge to go on" : "Snapped! Too wild");
-
-  if (sim.done && mode !== "done") {
-    mode = "done";
-    document.body.classList.add("peeled");
-    bank();
-  }
+  peeler.update(sim, dt); // also turns the fruit
   // once the rind is off, the fruit settles onto the ground
   const liftTarget = sim.done ? 0 : liftRest;
   sim.lift += (liftTarget - sim.lift) * (1 - Math.exp(-6 * dt));
+  if (mode === "gone") return; // the peel is gone: nothing left to simulate
   sim.step(dt);
   sim.snaps.length = 0;
-}
-
-/** The peel is off: settle its score. */
-function bank() {
-  if (banked) return;
-  banked = true;
-  if (!game.scored) {
-    showFlash("Peeled · peel by hand for a score", 3.5);
-    return;
+  if (mode === "peeling" && sim.done && peelOffscreen()) {
+    // out of the picture: despawn
+    mode = "gone";
+    peeler.active = false;
+    sim.grabbed = -1;
+    peelMesh.mesh.visible = false;
+    document.body.classList.add("peeled");
   }
-  const pieces = sim.pieces(), cm = PeelGame.longestCm(sim), whole = pieces.length === 1;
-  const record = cm > best + 0.5;
-  if (record) {
-    best = cm;
-    saveBest(best);
-  }
-  showFlash(`${whole ? "In one piece" : `Longest piece of ${pieces.length}`} · ${Math.round(cm)} cm${record ? " · new best!" : ""}`, 5);
-}
-
-function showFlash(text: string, secs = 2.2) {
-  flash = { text, until: performance.now() + secs * 1000 };
-}
-
-function updateHud() {
-  document.body.classList.toggle("scoring", game.scored && mode !== "intact");
-  const cm = sim.front > 0 ? PeelGame.longestCm(sim) : 0;
-  ui.len.textContent = `${Math.round(cm)} cm`;
-  ui.best.textContent = best > 0 ? `best ${Math.round(best)} cm` : "";
-  ui.care.style.setProperty("--v", game.care.toFixed(3));
-  ui.risk.style.setProperty("--v", game.risk.toFixed(3));
-  ui.riskRow.classList.toggle("hot", game.risk > 0.7);
-  const now = performance.now();
-  ui.flash.textContent = flash.text;
-  ui.flash.classList.toggle("on", now < flash.until);
 }
 
 function syncFruit() {
@@ -295,132 +204,18 @@ function syncFruit() {
   fruit.position.y = sim.lift;
 }
 
-/* ---------- pointer ---------- */
-const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), grabPlane = new THREE.Plane(), hit = new THREE.Vector3();
-let press: { t: number; x: number; y: number; fromIntact: boolean; grabbed: boolean } | null = null;
-
-function setPointer(e: PointerEvent) {
-  const r = canvas.getBoundingClientRect();
-  ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
-  ray.setFromCamera(ndc, camera);
-}
-/** The free particle nearest to the pointer on screen (within maxPx), or -1. */
-function pick(e: PointerEvent, maxPx: number): number {
-  const r = canvas.getBoundingClientRect(), v = new THREE.Vector3();
-  let best = -1, bd = maxPx * maxPx;
-  for (let k = 0; k < sim.np; k++) {
-    if (sim.w[k] === 0) continue;
-    v.set(sim.P[k * 3], sim.P[k * 3 + 1], sim.P[k * 3 + 2]).project(camera);
-    const dx = ((v.x + 1) / 2) * r.width + r.left - e.clientX, dy = ((1 - v.y) / 2) * r.height + r.top - e.clientY;
-    const d = dx * dx + dy * dy;
-    if (d < bd) {
-      bd = d;
-      best = k;
-    }
-  }
-  return best;
-}
-function screenDist(e: PointerEvent, k: number): number {
-  const r = canvas.getBoundingClientRect(), v = new THREE.Vector3(sim.P[k * 3], sim.P[k * 3 + 1], sim.P[k * 3 + 2]).project(camera);
-  return Math.hypot(((v.x + 1) / 2) * r.width + r.left - e.clientX, ((1 - v.y) / 2) * r.height + r.top - e.clientY);
-}
-/** Screen distance to the loose edge at the peel front (after a break), if it is within maxPx; else -1. */
-function frontPick(e: PointerEvent, maxPx: number): number {
-  if (!sim.frontLoose || sim.front === 0) return -1;
-  let bestD = Infinity;
-  for (let a = 0; a < PEEL_ROWS; a++) bestD = Math.min(bestD, screenDist(e, sim.front * PEEL_ROWS + a));
-  return bestD <= maxPx ? bestD : -1;
-}
-function grab(k: number) {
-  sim.grabbed = k;
-  const p = new THREE.Vector3(sim.P[k * 3], sim.P[k * 3 + 1], sim.P[k * 3 + 2]);
-  grabPlane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(new THREE.Vector3()), p);
-  Object.assign(sim.grabTarget, { x: p.x, y: p.y, z: p.z });
-  canvas.classList.add("dragging");
-}
-function moveGrab() {
-  if (sim.grabbed < 0 || !ray.ray.intersectPlane(grabPlane, hit)) return;
-  sim.grabTarget.x = hit.x;
-  sim.grabTarget.y = Math.max(hit.y, groundY + sim.p.thick);
-  sim.grabTarget.z = hit.z;
-}
-
-canvas.addEventListener("pointerdown", (e) => {
-  if (!sim) return;
-  try {
-    canvas.setPointerCapture(e.pointerId); // some mobile browsers refuse (e.g. a touch already taken by the page)
-  } catch {
-    /* the drag still works while the finger stays on the canvas */
-  }
-  setPointer(e);
-  press = { t: performance.now(), x: e.clientX, y: e.clientY, fromIntact: mode === "intact", grabbed: false };
-  if (mode === "intact") {
-    // lift the cap at the top (stem and all) and hand it to the pointer
-    sim.detachNext();
-    mode = "manual";
-    document.body.classList.add("peeling");
-    grab(sim.cap[0]);
-  } else {
-    const k = pick(e, 70), f = frontPick(e, 70);
-    if (f >= 0 && (k < 0 || f < screenDist(e, k))) {
-      // the peel broke at the fruit: lift the new edge and go on
-      const i = sim.front;
-      sim.detachNext();
-      grab(i * PEEL_ROWS + (PEEL_ROWS >> 1));
-    } else if (k >= 0) grab(k);
-    press.grabbed = sim.grabbed >= 0;
-  }
-  moveGrab();
-});
-canvas.addEventListener("pointermove", (e) => {
-  if (!sim) return;
-  setPointer(e);
-  moveGrab();
-  if (sim.grabbed < 0) canvas.classList.toggle("pointing", pick(e, 40) >= 0 || frontPick(e, 40) >= 0);
-});
-const release = (e: PointerEvent) => {
-  if (!sim || !press) return;
-  const click = performance.now() - press.t < 260 && Math.hypot(e.clientX - press.x, e.clientY - press.y) < 8;
-  sim.grabbed = -1;
-  canvas.classList.remove("dragging");
-  // a click (rather than a pull) lets the rest of the peel unwind by itself
-  // (a tap on the peel itself is just a grab: it must not hand a scored peel to the auto peel by accident)
-  if (click && !sim.done && (press.fromIntact || (mode === "manual" && !press.grabbed))) startAuto();
-  press = null;
-};
-canvas.addEventListener("pointerup", release);
-canvas.addEventListener("pointercancel", release);
+canvas.addEventListener("click", startAuto);
 
 ui.reset.addEventListener("click", () => {
+  peeler.reset();
+  sim.grabbed = -1;
   sim.lift = liftRest;
   sim.angle = 0;
-  angVel = 0;
   sim.reset();
-  game.reset(sim);
-  banked = false;
-  flash.until = 0;
+  peelMesh.mesh.visible = true;
   mode = "intact";
   document.body.classList.remove("peeling", "peeled");
 });
-
-/* ---------- review: a scripted pull (#pull) ---------- */
-let demoPull = -1;
-function runDemoPull(dt: number) {
-  if (demoPull === 0) {
-    sim.detachNext();
-    mode = "manual";
-    grab(sim.cap[0]);
-  }
-  demoPull += dt;
-  // drag the tab up and out to the right, then around the front and down
-  const t = demoPull, a = PEEL_AZ + 0.6 * Math.min(t, 6);
-  const rad = 0.55 + 0.1 * Math.min(t, 3), y = groundY + 0.95 - 0.08 * Math.min(t, 6);
-  Object.assign(sim.grabTarget, { x: Math.cos(a) * rad, y, z: Math.sin(a) * rad });
-  if (t > hashNum("pullt", 6)) {
-    sim.grabbed = -1;
-    demoPull = -1;
-  }
-}
 
 /* ---------- layout / loop ---------- */
 function resize() {
@@ -450,12 +245,7 @@ function loop() {
   }
   syncFruit();
   peelMesh.update();
-  updateHud();
-  ui.hint.textContent =
-    mode === "intact" ? "Grab the top and pull · slow and steady peels longer · or click to let it unwind"
-    : mode === "done" ? "Peeled · drag the peel around (gently)"
-    : sim.frontLoose ? "Grab the torn edge to go on"
-    : "Pull slowly for a thin, long peel · hurry and it snaps";
+  ui.hint.textContent = mode === "intact" ? "Tap the mandarin to peel it" : "";
   if (benchMs) ui.hint.textContent = `sim ${benchMs.toFixed(2)} ms / frame · ${sim.np} particles`;
   renderer.render(scene, camera);
   requestAnimationFrame(loop);
