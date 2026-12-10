@@ -51,6 +51,7 @@ const CL_W = 6; // nodes per shape-matching cluster
 const CL_S = 3; // stride between clusters (they overlap by CL_W - CL_S nodes)
 const PIN_W = 4; // weight of the attached row at the peel front when a cluster finds its placement
 const GRAB_W = 40; // ...and of the particle held by the hand (the hand wins)
+const GRAB_SELF_W = 0.3; // how much the held particle gives when the peel collides with itself
 const TEAR_RES = 240; // tear-line samples per turn
 const TEAR_MAX = 0.75; // max drift of the tear line where the strip starts (it must meet the top cap)
 const MIN_WIDTH = 0.45; // narrowest strip, as a fraction of the plain spiral's band height
@@ -109,6 +110,7 @@ export class PeelSim {
   private readonly cnt: Float32Array;
   private sleeping = false;
   private calm = 0; // frames in a row with almost no motion
+  private quiet = 0; // frames in a row with nothing but a little buzz (two layers squeezed against the fruit)
   private readonly P0: Float32Array; // scratch: positions at the start of the frame
   private sleepAngle = 0;
   private sleepLift = 0;
@@ -122,8 +124,6 @@ export class PeelSim {
   private readonly tri: Int32Array; // collision triangles over the peel (3 particle indices each)
   private readonly triNode: Int32Array; // strip node of each triangle (caps: -1 / n)
   private readonly Pprev: Float32Array; // positions at the start of the substep (for the side test)
-  private readonly slack: Uint8Array; // substeps a particle may pass through the peel (it is far from its shape)
-  private readonly slackCool: Uint16Array; // substeps before it may do that again (a wedged piece must not buzz)
   private readonly tHead = new Int32Array(8192); // triangle spatial hash
   private readonly eTri: Int32Array;
   private readonly eNext: Int32Array;
@@ -182,8 +182,6 @@ export class PeelSim {
     this.eTri = new Int32Array(TN.length * 16);
     this.eNext = new Int32Array(TN.length * 16);
     this.Pprev = new Float32Array(this.np * 3);
-    this.slack = new Uint8Array(this.np);
-    this.slackCool = new Uint16Array(this.np);
     this.tension = new Float32Array(this.n + 1);
     this.reset(false);
   }
@@ -193,6 +191,7 @@ export class PeelSim {
     if (newTear) this.rand = mulberry(++this.seed);
     this.sleeping = false;
     this.calm = 0;
+    this.quiet = 0;
     this.front = 0;
     this.grabbed = -1;
     this.steer = 0;
@@ -204,8 +203,6 @@ export class PeelSim {
     this.cut.fill(0);
     this.tension.fill(0);
     this.snaps.length = 0;
-    this.slack.fill(0);
-    this.slackCool.fill(0);
     this.nEnd = -1; // force a topology rebuild
     this.clKey = [];
     this.relayout(0);
@@ -340,6 +337,7 @@ export class PeelSim {
     this.snaps.push(c);
     this.sleeping = false;
     this.calm = 0;
+    this.quiet = 0;
     return true;
   }
 
@@ -500,6 +498,7 @@ export class PeelSim {
     }
     this.sleeping = false;
     this.calm = 0;
+    this.quiet = 0;
     const c = Math.cos(this.angle), s = Math.sin(this.angle);
     const parts: number[] = Array.from({ length: ROWS }, (_, a) => i * ROWS + a);
     if (i === 0) for (let q = 0; q < CAP_N; q++) parts.push(this.cap[0] + q);
@@ -580,6 +579,7 @@ export class PeelSim {
       if (gi < 0 && Math.abs(this.angle - this.sleepAngle) < 1e-6 && Math.abs(this.lift - this.sleepLift) < 1e-6) return;
       this.sleeping = false;
       this.calm = 0;
+      this.quiet = 0;
     }
     this.pinAll();
     const sdt = dt / substeps, g = this.p.gravity * sdt * sdt, damp = Math.exp(-2 * sdt);
@@ -587,10 +587,6 @@ export class PeelSim {
     const P = this.P, Q = this.Q, w = this.w;
     for (let s = 0; s < substeps; s++) {
       this.Pprev.set(P);
-      for (let k = 0; k < this.np; k++) {
-        if (this.slack[k] > 0) this.slack[k]--;
-        if (this.slackCool[k] > 0) this.slackCool[k]--;
-      }
       for (let k = 0; k < this.np; k++) {
         if (w[k] === 0 || k === gi) continue;
         const j = k * 3;
@@ -637,8 +633,12 @@ export class PeelSim {
       nf++;
     }
     // still = on average below 0.02 units/s, and nothing faster than 0.2 (a contact may tick once in a while)
-    this.calm = gi < 0 && vmax / dt < 0.2 && Math.sqrt(v2 / Math.max(nf, 1)) / dt < 0.02 ? this.calm + 1 : 0;
-    if (this.calm > 30) {
+    const rms = Math.sqrt(v2 / Math.max(nf, 1)) / dt;
+    this.calm = gi < 0 && vmax / dt < 0.2 && rms < 0.02 ? this.calm + 1 : 0;
+    // a peel that only buzzes in a spot or two (layers squeezed against the fruit, which no push satisfies) is put
+    // to sleep too, after a second: a still peel must look still
+    this.quiet = gi < 0 && vmax / dt < 1.5 && rms < 0.12 ? this.quiet + 1 : 0;
+    if (this.calm > 30 || this.quiet > 60) {
       this.sleeping = true;
       this.sleepAngle = this.angle;
       this.sleepLift = this.lift;
@@ -781,10 +781,6 @@ export class PeelSim {
     for (let k = 0; k < this.np; k++) {
       if (cnt[k] === 0) continue;
       const j = k * 3, f = alpha / cnt[k];
-      // far from where its shape wants it (tangled after a violent move): let it pass through the peel for a few
-      // substeps, so the shape can untangle instead of fighting the collision for ever
-      const dev = Math.hypot(acc[j], acc[j + 1], acc[j + 2]) / cnt[k];
-      if (dev > 1.5 * this.p.thick && this.slackCool[k] === 0) { this.slack[k] = 10; this.slackCool[k] = 600; }
       P[j] += acc[j] * f;
       P[j + 1] += acc[j + 1] * f;
       P[j + 2] += acc[j + 2] * f;
@@ -939,8 +935,8 @@ export class PeelSim {
   }
 
   /**
-   * Keep the peel from passing through itself: every particle against the triangles of the rest of the peel (like
-   * cloth self-collision). A particle remembers which side of a triangle it was on at the start of the substep, so a
+   * Keep the peel from passing through itself: every particle, and the middle of every edge along the strip, against
+   * the triangles of the rest of the peel (like cloth self-collision). A particle remembers which side of a triangle it was on at the start of the substep, so a
    * fast move cannot slip it through; it is kept a rind thickness away, on that side. Pairs that lay side by side on
    * the fruit (neighbouring turns along a tear line) are exempt where they touch edge to edge.
    */
@@ -974,15 +970,25 @@ export class PeelSim {
             head[h] = ne++;
           }
     }
-    for (let k = 0; k < this.np; k++) {
-      if (w[k] === 0 || this.slack[k] > 0) continue;
-      const jk = k * 3, nk = this.partNode[k], wp = k === gi ? 0 : 1;
-      let budget = 96; // bounded work per particle, even if the peel is bunched up in one spot
-      for (let e = head[hash(cell(P[jk]), cell(P[jk + 1]), cell(P[jk + 2]))]; e !== -1 && budget-- > 0; e = eNext[e]) {
+    // a point of the peel (a particle, or the middle of an edge between two particles along a row: the triangles
+    // are larger than the gap they must keep, so two strips could cross between particles otherwise) against the
+    // triangles near it
+    // the hand gives a little (so it cannot press the strip it holds through another one), and a point lying on the
+    // table cannot be pushed into it: the layer on top has to move up instead
+    const floorY = this.groundY + this.p.thick / 2 + 0.002;
+    const wt = (q: number, up: number) => (q === gi ? GRAB_SELF_W : up < 0 && P[q * 3 + 1] <= floorY ? 0 : w[q]);
+    const point = (k: number, k2: number) => {
+      const jk = k * 3, j2 = k2 < 0 ? jk : k2 * 3, h = k2 < 0 ? 1 : 0.5, h2 = 1 - h;
+      if (w[k] === 0 && (k2 < 0 || w[k2] === 0)) return;
+      const X = P[jk] * h + P[j2] * h2, Y = P[jk + 1] * h + P[j2 + 1] * h2, Z = P[jk + 2] * h + P[j2 + 2] * h2;
+      const SX = S[jk] * h + S[j2] * h2, SY = S[jk + 1] * h + S[j2 + 1] * h2, SZ = S[jk + 2] * h + S[j2 + 2] * h2;
+      const RX = R[jk] * h + R[j2] * h2, RY = R[jk + 1] * h + R[j2 + 1] * h2, RZ = R[jk + 2] * h + R[j2 + 2] * h2;
+      const nk = this.partNode[k];
+      let budget = 96; // bounded work per point, even if the peel is bunched up in one spot
+      for (let e = head[hash(cell(X), cell(Y), cell(Z))]; e !== -1 && budget-- > 0; e = eNext[e]) {
         const t = eTri[e], a = T[3 * t], b = T[3 * t + 1], c = T[3 * t + 2];
         const tn = this.triNode[t] === BOTTOM ? this.nEnd : this.triNode[t];
-        if (a === k || b === k || c === k || Math.abs(tn - nk) <= 3) continue;
-        if (this.slack[a] > 0 || this.slack[b] > 0 || this.slack[c] > 0) continue;
+        if (a === k || b === k || c === k || a === k2 || b === k2 || c === k2 || Math.abs(tn - nk) <= 3) continue;
         const ja = a * 3, jb = b * 3, jc = c * 3;
         // current plane
         const ux = P[jb] - P[ja], uy = P[jb + 1] - P[ja + 1], uz = P[jb + 2] - P[ja + 2];
@@ -991,15 +997,17 @@ export class PeelSim {
         const nl = Math.hypot(nx, ny, nz);
         if (nl < 1e-10) continue;
         nx /= nl; ny /= nl; nz /= nl;
-        const px = P[jk] - P[ja], py = P[jk + 1] - P[ja + 1], pz = P[jk + 2] - P[ja + 2];
+        const px = X - P[ja], py = Y - P[ja + 1], pz = Z - P[ja + 2];
         const d = px * nx + py * ny + pz * nz;
         // side at the start of the substep
         const sux = S[jb] - S[ja], suy = S[jb + 1] - S[ja + 1], suz = S[jb + 2] - S[ja + 2];
         const svx = S[jc] - S[ja], svy = S[jc + 1] - S[ja + 1], svz = S[jc + 2] - S[ja + 2];
         const mx = suy * svz - suz * svy, my = suz * svx - sux * svz, mz = sux * svy - suy * svx;
-        const d0 = (S[jk] - S[ja]) * mx + (S[jk + 1] - S[ja + 1]) * my + (S[jk + 2] - S[ja + 2]) * mz;
+        const d0 = (SX - S[ja]) * mx + (SY - S[ja + 1]) * my + (SZ - S[ja + 2]) * mz;
         const side = d0 > 0 ? 1 : d0 < 0 ? -1 : d >= 0 ? 1 : -1;
-        if (side * d >= sep || d * side < -0.08) continue; // clear of it (or far behind: not this triangle)
+        // clear of it; or already through by more than half the gap: then it is not pushed back (a crossing that
+        // got locked in would otherwise be fought for ever, and the fight spreads), the shape pulls it out instead
+        if (side * d >= sep || d * side < -0.5 * sep) continue;
         // the projection must land inside the triangle (barycentric, with a hair of slack for the shared diagonals)
         const qx = px - d * nx, qy = py - d * ny, qz = pz - d * nz;
         const uu = ux * ux + uy * uy + uz * uz, uv = ux * vx + uy * vy + uz * vz, vv = vx * vx + vy * vy + vz * vz;
@@ -1009,14 +1017,15 @@ export class PeelSim {
         if (b0 < -0.02 || b1 < -0.02 || b2 < -0.02) continue;
         // pieces that lay against each other on the fruit (neighbouring turns along a tear line, a cap and the turn
         // around it) may stay that way: not a collision
-        if (restTriDist2(R, jk, ja, jb, jc) < 1.5 * sep * (1.5 * sep)) continue;
-        // push particle and triangle apart along the normal (the hand and the attached rind do not move)
-        const wa = a === gi ? 0 : w[a], wb = b === gi ? 0 : w[b], wc = c === gi ? 0 : w[c];
-        const den2 = wp + b0 * b0 * wa + b1 * b1 * wb + b2 * b2 * wc;
+        if (restTriDist2(RX, RY, RZ, R, ja, jb, jc) < 1.5 * sep * (1.5 * sep)) continue;
+        // push point and triangle apart along the normal (the hand and the attached rind do not move)
+        const up = side * ny; // the point moves along side * n, the triangle the other way
+        const wp = wt(k, up), wp2 = k2 < 0 ? 0 : wt(k2, up), wa = wt(a, -up), wb = wt(b, -up), wc = wt(c, -up);
+        const den2 = h * h * wp + h2 * h2 * wp2 + b0 * b0 * wa + b1 * b1 * wb + b2 * b2 * wc;
         if (den2 < 1e-9) continue;
         const lam = (side * sep - d) / den2;
-        const fp = lam * wp, fa = -lam * b0 * wa, fb = -lam * b1 * wb, fc = -lam * b2 * wc;
-        for (const [j, f] of [[jk, fp], [ja, fa], [jb, fb], [jc, fc]] as const) {
+        const fp = lam * h * wp, fp2 = lam * h2 * wp2, fa = -lam * b0 * wa, fb = -lam * b1 * wb, fc = -lam * b2 * wc;
+        for (const [j, f] of [[jk, fp], [j2, fp2], [ja, fa], [jb, fb], [jc, fc]] as const) {
           if (f === 0) continue;
           P[j] += nx * f; P[j + 1] += ny * f; P[j + 2] += nz * f;
           // separation without bounce, and contact soaks up energy
@@ -1024,17 +1033,25 @@ export class PeelSim {
           for (let o = 0; o < 3; o++) Q[j + o] = P[j + o] - (P[j + o] - Q[j + o]) * 0.7;
         }
       }
+    };
+    for (let k = 0; k < this.np; k++) if (w[k] !== 0) point(k, -1);
+    for (let i = 0; i + 1 < this.nEnd; i++) {
+      if (this.cut[i + 1]) continue;
+      for (let a = 0; a < ROWS; a++) {
+        const k = i * ROWS + a, k2 = k + ROWS;
+        if (w[k] !== 0 || w[k2] !== 0) point(k, k2);
+      }
     }
   }
 }
 
 export const PEEL_ROWS = ROWS;
 
-/** Squared distance from rest point k to rest triangle (a, b, c), all given as offsets into R (closest point, Ericson). */
-function restTriDist2(R: Float32Array, k: number, a: number, b: number, c: number): number {
+/** Squared distance from rest point (x, y, z) to rest triangle (a, b, c), given as offsets into R (closest point, Ericson). */
+function restTriDist2(x: number, y: number, z: number, R: Float32Array, a: number, b: number, c: number): number {
   const ax = R[a], ay = R[a + 1], az = R[a + 2];
   const abx = R[b] - ax, aby = R[b + 1] - ay, abz = R[b + 2] - az, acx = R[c] - ax, acy = R[c + 1] - ay, acz = R[c + 2] - az;
-  const apx = R[k] - ax, apy = R[k + 1] - ay, apz = R[k + 2] - az;
+  const apx = x - ax, apy = y - ay, apz = z - az;
   const d1 = abx * apx + aby * apy + abz * apz, d2 = acx * apx + acy * apy + acz * apz;
   const at = (u: number, v: number) => {
     const x = apx - u * abx - v * acx, y = apy - u * aby - v * acy, z = apz - u * abz - v * acz;
