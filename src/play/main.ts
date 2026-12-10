@@ -347,7 +347,11 @@ function moveGrab() {
 
 canvas.addEventListener("pointerdown", (e) => {
   if (!sim) return;
-  canvas.setPointerCapture(e.pointerId);
+  try {
+    canvas.setPointerCapture(e.pointerId); // some mobile browsers refuse (e.g. a touch already taken by the page)
+  } catch {
+    /* the drag still works while the finger stays on the canvas */
+  }
   setPointer(e);
   press = { t: performance.now(), x: e.clientX, y: e.clientY, fromIntact: mode === "intact", grabbed: false };
   if (mode === "intact") {
@@ -425,7 +429,7 @@ function resize() {
   camera.aspect = w / h;
   const vf = THREE.MathUtils.degToRad(camera.fov), hf = 2 * Math.atan(Math.tan(vf / 2) * camera.aspect);
   const portrait = w / h < 0.9; // phones: the fruit fills the width, the peel may run off the sides
-  const dist = Math.max(1.9 / (2 * Math.tan(vf / 2)), (portrait ? 1.55 : 2.6) / (2 * Math.tan(hf / 2)));
+  const dist = Math.max(1.9 / (2 * Math.tan(vf / 2)), (portrait ? 1.2 : 2.6) / (2 * Math.tan(hf / 2)));
   AIM.set(0, groundY + 0.32, 0);
   camera.position.copy(AIM).addScaledVector(CDIR, dist);
   camera.lookAt(AIM);
