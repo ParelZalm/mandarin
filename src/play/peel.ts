@@ -96,8 +96,12 @@ export class PeelSim {
   private wanderW = 0; // slow random wander of the strip width (fraction of the band height)
   private rand = mulberry(7);
   private seed = 7;
-  private readonly hashHead = new Int32Array(8192);
-  private readonly hashNext: Int32Array;
+  private readonly tri: Int32Array; // collision triangles over the peel (3 particle indices each)
+  private readonly triNode: Int32Array; // strip node of each triangle (caps: -1 / n)
+  private readonly Pprev: Float32Array; // positions at the start of the substep (for the side test)
+  private readonly tHead = new Int32Array(8192); // triangle spatial hash
+  private readonly eTri: Int32Array;
+  private readonly eNext: Int32Array;
 
   constructor(readonly shape: FruitShape, readonly p: PeelParams) {
     const T = p.turns;
@@ -159,7 +163,27 @@ export class PeelSim {
     this.P = new Float32Array(this.np * 3);
     this.Q = new Float32Array(this.np * 3);
     this.w = new Float32Array(this.np);
-    this.hashNext = new Int32Array(this.np);
+    // collision triangles: two per quad of the strip, and the cap discs (centre fan + ring)
+    const TR: number[] = [], TN: number[] = [];
+    for (let i = 0; i + 1 < this.n; i++)
+      for (let a = 0; a + 1 < ROWS; a++) {
+        const p00 = i * ROWS + a, p10 = p00 + ROWS, p01 = p00 + 1, p11 = p10 + 1;
+        TR.push(p00, p10, p01, p10, p11, p01);
+        TN.push(i, i);
+      }
+    for (let c = 0; c < 2; c++) {
+      const c0 = this.cap[c], node = c === 0 ? -1 : this.n;
+      for (let m = 0; m < CAP_M; m++) {
+        const i0 = c0 + 1 + m, i1 = i0 + 1, r0 = c0 + CAP_M + 2 + m, r1 = r0 + 1;
+        TR.push(c0, i0, i1, i0, i1, r0, i1, r1, r0);
+        TN.push(node, node, node);
+      }
+    }
+    this.tri = Int32Array.from(TR);
+    this.triNode = Int32Array.from(TN);
+    this.eTri = new Int32Array(TN.length * 16);
+    this.eNext = new Int32Array(TN.length * 16);
+    this.Pprev = new Float32Array(this.np * 3);
     this.reset(false);
   }
 
@@ -430,6 +454,7 @@ export class PeelSim {
     this.P0.set(this.P);
     const P = this.P, Q = this.Q, w = this.w;
     for (let s = 0; s < substeps; s++) {
+      this.Pprev.set(P);
       for (let k = 0; k < this.np; k++) {
         if (w[k] === 0 || k === gi) continue;
         const j = k * 3;
@@ -463,13 +488,16 @@ export class PeelSim {
     }
     this.rigidify(0.85);
     // sleep once nothing has moved noticeably for half a second
-    let vmax = 0;
+    let vmax = 0, v2 = 0, nf = 0;
     for (let k = 0; k < this.np; k++) {
       if (w[k] === 0) continue;
       const j = k * 3;
       vmax = Math.max(vmax, Math.abs(P[j] - this.P0[j]), Math.abs(P[j + 1] - this.P0[j + 1]), Math.abs(P[j + 2] - this.P0[j + 2]));
+      v2 += (P[j] - this.P0[j]) ** 2 + (P[j + 1] - this.P0[j + 1]) ** 2 + (P[j + 2] - this.P0[j + 2]) ** 2;
+      nf++;
     }
-    this.calm = gi < 0 && vmax / dt < 0.03 ? this.calm + 1 : 0;
+    // still = on average below 0.02 units/s, and nothing faster than 0.2 (a contact may tick once in a while)
+    this.calm = gi < 0 && vmax / dt < 0.2 && Math.sqrt(v2 / Math.max(nf, 1)) / dt < 0.02 ? this.calm + 1 : 0;
     if (this.calm > 30) {
       this.sleeping = true;
       this.sleepAngle = this.angle;
@@ -656,48 +684,92 @@ export class PeelSim {
     Q[j + 2] = P[j + 2] - (tz * (1 - mu) + keepN * nz);
   }
 
-  /** Keep layers of the coiled peel from passing through each other (particle spheres, spatial hash). */
+  /**
+   * Keep the peel from passing through itself: every particle against the triangles of the rest of the peel (like
+   * cloth self-collision). A particle remembers which side of a triangle it was on at the start of the substep, so a
+   * fast move cannot slip it through; it is kept a rind thickness away, on that side. Pairs that lay side by side on
+   * the fruit (neighbouring turns along a tear line) are exempt where they touch edge to edge.
+   */
   private selfCollide(): void {
-    const P = this.P, w = this.w, head = this.hashHead, next = this.hashNext;
-    const r = this.p.thick * 0.62, cs = 2 * r, min2 = cs * cs, mask = head.length - 1;
+    const P = this.P, Q = this.Q, S = this.Pprev, w = this.w, R = this.rest, T = this.tri, gi = this.grabbed;
+    const sep = this.p.thick * 1.15, cs = 0.06, mask = this.tHead.length - 1;
     const cell = (v: number) => Math.floor(v / cs);
     const hash = (x: number, y: number, z: number) => ((x * 73856093) ^ (y * 19349663) ^ (z * 83492791)) & mask;
+    const head = this.tHead, eTri = this.eTri, eNext = this.eNext;
     head.fill(-1);
-    for (let k = 0; k < this.np; k++) {
-      if (w[k] === 0) continue;
-      const h = hash(cell(P[k * 3]), cell(P[k * 3 + 1]), cell(P[k * 3 + 2]));
-      next[k] = head[h];
-      head[h] = k;
+    let ne = 0;
+    const nt = T.length / 3;
+    for (let t = 0; t < nt; t++) {
+      const a = T[3 * t], b = T[3 * t + 1], c = T[3 * t + 2];
+      if (w[a] === 0 && w[b] === 0 && w[c] === 0) continue;
+      let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+      for (const q of [a, b, c]) {
+        const j = q * 3;
+        x0 = Math.min(x0, P[j]); x1 = Math.max(x1, P[j]);
+        y0 = Math.min(y0, P[j + 1]); y1 = Math.max(y1, P[j + 1]);
+        z0 = Math.min(z0, P[j + 2]); z1 = Math.max(z1, P[j + 2]);
+      }
+      for (let cx = cell(x0 - sep); cx <= cell(x1 + sep); cx++)
+        for (let cy = cell(y0 - sep); cy <= cell(y1 + sep); cy++)
+          for (let cz = cell(z0 - sep); cz <= cell(z1 + sep); cz++) {
+            if (ne >= eTri.length) continue;
+            const h = hash(cx, cy, cz);
+            eTri[ne] = t;
+            eNext[ne] = head[h];
+            head[h] = ne++;
+          }
     }
     for (let k = 0; k < this.np; k++) {
       if (w[k] === 0) continue;
-      const j = k * 3, cx = cell(P[j]), cy = cell(P[j + 1]), cz = cell(P[j + 2]), nk = this.partNode[k];
-      for (let ox = -1; ox <= 1; ox++)
-        for (let oy = -1; oy <= 1; oy++)
-          for (let oz = -1; oz <= 1; oz++)
-            for (let m = head[hash(cx + ox, cy + oy, cz + oz)]; m !== -1; m = next[m]) {
-              if (m <= k || Math.abs(this.partNode[m] - nk) <= 3) continue;
-              const i = m * 3;
-              const dx = P[i] - P[j], dy = P[i + 1] - P[j + 1], dz = P[i + 2] - P[j + 2];
-              const d2 = dx * dx + dy * dy + dz * dz;
-              if (d2 >= min2 || d2 < 1e-12) continue;
-              // pieces that touched on the fruit (neighbouring turns, the cap and the first turn) may stay that close
-              const R = this.rest, rd = Math.hypot(R[i] - R[j], R[i + 1] - R[j + 1], R[i + 2] - R[j + 2]);
-              const target = Math.min(cs, rd * 0.9);
-              const d = Math.sqrt(d2);
-              if (d >= target) continue;
-              const f = (0.5 * (target - d)) / d;
-              const wk = k === this.grabbed ? 0 : 1, wm = m === this.grabbed ? 0 : 1, s = wk + wm;
-              if (s === 0) continue;
-              const fk = (f * 2 * wk) / s, fm = (f * 2 * wm) / s;
-              P[j] -= dx * fk; P[j + 1] -= dy * fk; P[j + 2] -= dz * fk;
-              P[i] += dx * fm; P[i + 1] += dy * fm; P[i + 2] += dz * fm;
-              const Q = this.Q; // separation without bounce
-              Q[j] -= dx * fk; Q[j + 1] -= dy * fk; Q[j + 2] -= dz * fk;
-              Q[i] += dx * fm; Q[i + 1] += dy * fm; Q[i + 2] += dz * fm;
-              // contact soaks up energy: pieces pressed together come to rest instead of buzzing
-              for (const o of [i, j]) for (let c = 0; c < 3; c++) Q[o + c] = P[o + c] - (P[o + c] - Q[o + c]) * 0.6;
-            }
+      const jk = k * 3, nk = this.partNode[k], wp = k === gi ? 0 : 1;
+      for (let e = head[hash(cell(P[jk]), cell(P[jk + 1]), cell(P[jk + 2]))]; e !== -1; e = eNext[e]) {
+        const t = eTri[e], a = T[3 * t], b = T[3 * t + 1], c = T[3 * t + 2];
+        if (a === k || b === k || c === k || Math.abs(this.triNode[t] - nk) <= 3) continue;
+        const ja = a * 3, jb = b * 3, jc = c * 3;
+        // current plane
+        const ux = P[jb] - P[ja], uy = P[jb + 1] - P[ja + 1], uz = P[jb + 2] - P[ja + 2];
+        const vx = P[jc] - P[ja], vy = P[jc + 1] - P[ja + 1], vz = P[jc + 2] - P[ja + 2];
+        let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+        const nl = Math.hypot(nx, ny, nz);
+        if (nl < 1e-10) continue;
+        nx /= nl; ny /= nl; nz /= nl;
+        const px = P[jk] - P[ja], py = P[jk + 1] - P[ja + 1], pz = P[jk + 2] - P[ja + 2];
+        const d = px * nx + py * ny + pz * nz;
+        // side at the start of the substep
+        const sux = S[jb] - S[ja], suy = S[jb + 1] - S[ja + 1], suz = S[jb + 2] - S[ja + 2];
+        const svx = S[jc] - S[ja], svy = S[jc + 1] - S[ja + 1], svz = S[jc + 2] - S[ja + 2];
+        const mx = suy * svz - suz * svy, my = suz * svx - sux * svz, mz = sux * svy - suy * svx;
+        const d0 = (S[jk] - S[ja]) * mx + (S[jk + 1] - S[ja + 1]) * my + (S[jk + 2] - S[ja + 2]) * mz;
+        const side = d0 > 0 ? 1 : d0 < 0 ? -1 : d >= 0 ? 1 : -1;
+        if (side * d >= sep || d * side < -0.08) continue; // clear of it (or far behind: not this triangle)
+        // the projection must land inside the triangle (barycentric, with a hair of slack for the shared diagonals)
+        const qx = px - d * nx, qy = py - d * ny, qz = pz - d * nz;
+        const uu = ux * ux + uy * uy + uz * uz, uv = ux * vx + uy * vy + uz * vz, vv = vx * vx + vy * vy + vz * vz;
+        const qu = qx * ux + qy * uy + qz * uz, qv = qx * vx + qy * vy + qz * vz, den = uu * vv - uv * uv;
+        if (den < 1e-14) continue;
+        const b1 = (vv * qu - uv * qv) / den, b2 = (uu * qv - uv * qu) / den, b0 = 1 - b1 - b2;
+        if (b0 < -0.02 || b1 < -0.02 || b2 < -0.02) continue;
+        // side by side on the fruit (edge to edge along a tear line): not a collision
+        const rmin = Math.min(
+          Math.hypot(R[ja] - R[jk], R[ja + 1] - R[jk + 1], R[ja + 2] - R[jk + 2]),
+          Math.hypot(R[jb] - R[jk], R[jb + 1] - R[jk + 1], R[jb + 2] - R[jk + 2]),
+          Math.hypot(R[jc] - R[jk], R[jc + 1] - R[jk + 1], R[jc + 2] - R[jk + 2]),
+        );
+        if (rmin < 0.6 * this.p.spacing && Math.abs(d0) < 0.5 * sep * (Math.hypot(mx, my, mz) || 1)) continue;
+        // push particle and triangle apart along the normal (the hand and the attached rind do not move)
+        const wa = a === gi ? 0 : w[a], wb = b === gi ? 0 : w[b], wc = c === gi ? 0 : w[c];
+        const den2 = wp + b0 * b0 * wa + b1 * b1 * wb + b2 * b2 * wc;
+        if (den2 < 1e-9) continue;
+        const lam = (side * sep - d) / den2;
+        const fp = lam * wp, fa = -lam * b0 * wa, fb = -lam * b1 * wb, fc = -lam * b2 * wc;
+        for (const [j, f] of [[jk, fp], [ja, fa], [jb, fb], [jc, fc]] as const) {
+          if (f === 0) continue;
+          P[j] += nx * f; P[j + 1] += ny * f; P[j + 2] += nz * f;
+          // separation without bounce, and contact soaks up energy
+          Q[j] += nx * f; Q[j + 1] += ny * f; Q[j + 2] += nz * f;
+          for (let o = 0; o < 3; o++) Q[j + o] = P[j + o] - (P[j + o] - Q[j + o]) * 0.7;
+        }
+      }
     }
   }
 }
