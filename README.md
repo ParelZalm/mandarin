@@ -2,7 +2,25 @@
 
 A portfolio built around a peeled mandarin rendered in WebGL (three.js). Each segment is a project: hover a segment to preview it, click it to slide the segment out with the project in the background, and follow **View project** to the detail page.
 
-- `index.html` is the self-contained page. The model and its baked photo textures are embedded, and three.js loads from jsDelivr.
-- `project.html` is the project detail page (`project.html?p=<slug>`).
+**Play** (`/play/`) is a separate toy: peel the mandarin in one continuous spiral. Click to let the peel unwind by itself, or grab the stem cap and pull. The fruit turns with your pull and the strip tears off along the spiral cut.
 
-Deep links: `index.html#open=3` opens project 3, and `#hover=3` previews it.
+## Structure
+
+- `public/index.html` is the portfolio: one self-contained page (model and baked photo textures inlined), copied to the site as-is.
+- `public/project.html` is the project detail page (`project.html?p=<slug>`).
+- `public/assets/` holds the model (`mandarin.glb`), the baked segment atlas and the photo matcap, used by Play.
+- `play/` and `src/play/` hold the Play page (Vite + TypeScript + three.js):
+  - `peel.ts` simulates the peel as a ribbon of particles (position-based dynamics);
+  - `peelMesh.ts` turns the particles into a solid strip;
+  - `materials.ts` has the photo-lit fruit and the procedural rind;
+  - `main.ts` sets up the scene and the interaction.
+
+## Develop
+
+```sh
+npm install
+npm run dev      # opens /play/
+npm run build    # -> dist/ (deployed to GitHub Pages by .github/workflows/pages.yml)
+```
+
+Review hooks on the play page: `#auto` starts the auto-peel, `#pull` runs a scripted pull, `#ff=N` fast-forwards N frames and `#freeze` stops there.
