@@ -316,43 +316,51 @@ export function startScene({ push, back }) {
   window.addEventListener("resize", resize, { signal });
 
   /* ---------- depth of field (post) ---------- */
+  // The fruit is focused on its front and goes soft away from it. An open segment stays clean: it is drawn
+  // into a mask (white = how far it has slid out) and the post pass leaves masked pixels sharp and doesn't
+  // let them spread blur onto their neighbours.
   const postScene = new THREE.Scene(), postCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   const postMat = new THREE.ShaderMaterial({
-    uniforms: { tCol: { value: null }, tDep: { value: null }, uTexel: { value: new THREE.Vector2() }, uNear: { value: camera.near },
+    uniforms: { tCol: { value: null }, tDep: { value: null }, tMask: { value: null }, uMaskOn: { value: 0 },
+                uTexel: { value: new THREE.Vector2() }, uNear: { value: camera.near },
                 uFar: { value: camera.far }, uFocus: { value: 4 }, uAper: { value: 45 }, uMax: { value: 9 } },
     vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
     fragmentShader: `
-      uniform sampler2D tCol; uniform sampler2D tDep; uniform vec2 uTexel;
+      uniform sampler2D tCol; uniform sampler2D tDep; uniform sampler2D tMask; uniform float uMaskOn; uniform vec2 uTexel;
       uniform float uNear; uniform float uFar; uniform float uFocus; uniform float uAper; uniform float uMax;
       varying vec2 vUv;
       float vz(vec2 uv) { float z = texture2D(tDep, uv).x * 2.0 - 1.0; return 2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear)); }
       float coc(float z) { return clamp(abs(z - uFocus) / z * uAper, 0.0, uMax); }    // blur radius in pixels (thin lens)
+      float mk(vec2 uv) { return uMaskOn > 0.5 ? texture2D(tMask, uv).r : 0.0; }
       void main() {
         float cz = vz(vUv), cc = coc(cz);
         vec4 acc = texture2D(tCol, vUv); float ws = 1.0;
         for (int i = 0; i < 48; i++) {                          // golden-angle disc, scatter-as-gather
           float fi = float(i) + 0.5, r = sqrt(fi / 48.0) * uMax, a = fi * 2.39996323;
           vec2 suv = vUv + vec2(cos(a), sin(a)) * r * uTexel;
-          float sz = vz(suv), w = smoothstep(r - 1.0, r + 0.5, coc(sz));   // this sample's blur disc reaches us
+          float sz = vz(suv), w = smoothstep(r - 1.0, r + 0.5, coc(sz) * (1.0 - mk(suv)));   // this sample's blur disc reaches us
           if (sz > cz + 0.02) w *= smoothstep(r - 1.0, r + 0.5, cc);       // background never smears over a sharper front
           acc += texture2D(tCol, suv) * w; ws += w;
         }
-        gl_FragColor = acc / ws;
+        gl_FragColor = mix(acc / ws, texture2D(tCol, vUv), mk(vUv));
       }`,
     depthTest: false, depthWrite: false, blending: THREE.NoBlending, toneMapped: false });
   postScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), postMat));
-  let rt = null;
+  let rt = null, maskRt = null;
+  const maskMat = new THREE.MeshBasicMaterial({ toneMapped: false }), clearC = new THREE.Color();
   function sizePost() {
     if (/nodof/.test(location.hash)) return;
     const v = renderer.getDrawingBufferSize(new THREE.Vector2()), pr = renderer.getPixelRatio();
-    rt?.dispose();
+    rt?.dispose(); maskRt?.dispose();
+    maskRt = new THREE.WebGLRenderTarget(v.x, v.y, { samples: 4 });   // multisampled, so its edge matches the picture's
+    postMat.uniforms.tMask.value = maskRt.texture;
     rt = new THREE.WebGLRenderTarget(v.x, v.y, { samples: 4, depthTexture: new THREE.DepthTexture(v.x, v.y) });
     rt.isXRRenderTarget = true;                                 // three then tone-maps + sRGB-encodes exactly as it does on screen
     rt.texture.colorSpace = THREE.SRGBColorSpace; rt.texture.internalFormat = "RGBA8";   // ...and the bytes are stored as-is
     postMat.uniforms.tCol.value = rt.texture; postMat.uniforms.tDep.value = rt.depthTexture;
     postMat.uniforms.uTexel.value.set(1 / v.x, 1 / v.y);
-    postMat.uniforms.uAper.value = postMat.userData.aper = hp("dof", 1.6) * 45 * pr * v.y / (900 * pr);
-    postMat.uniforms.uMax.value = postMat.userData.max = 9 * pr * v.y / (900 * pr);
+    postMat.uniforms.uAper.value = postMat.userData.aper = hp("dof", 2.1) * 45 * pr * v.y / (900 * pr);
+    postMat.uniforms.uMax.value = postMat.userData.max = 11 * pr * v.y / (900 * pr);
   }
 
 
@@ -589,6 +597,18 @@ export function startScene({ push, back }) {
   }
   if (MATCH) document.body.classList.add("match");
   const SOLO = location.hash.match(/solo=(\d+)/)?.[1];
+  function drawMask() {
+    const out = segs.filter((s) => s.o > 0);
+    postMat.uniforms.uMaskOn.value = out.length ? 1 : 0;
+    if (!out.length) return;
+    renderer.getClearColor(clearC); const ca = renderer.getClearAlpha(), ac = renderer.autoClear;
+    renderer.setRenderTarget(maskRt); renderer.setClearColor(0x000000, 1); renderer.clear(); renderer.autoClear = false;
+    for (const s of out) {
+      const m = s.mesh.material; maskMat.color.setScalar(ease(s.o)); maskMat.side = m.side;
+      s.mesh.material = maskMat; renderer.render(s.mesh, camera); s.mesh.material = m;
+    }
+    renderer.autoClear = ac; renderer.setClearColor(clearC, ca);
+  }
   function loop() {
     if (disposed) return;
     if (!SOLO) update(Math.min(clock.getDelta(), 0.05));
@@ -601,6 +621,7 @@ export function startScene({ push, back }) {
       const home = camera.position.distanceTo(focusP) - fruitR * hp("ff", 0.55);
       postMat.uniforms.uFocus.value = Z.seg ? THREE.MathUtils.lerp(home, Math.max(0.05, Z.box.distanceToPoint(camera.position)), ease(Z.z)) : home;
       renderer.setRenderTarget(rt); renderer.render(scene, camera);
+      drawMask();
       renderer.setRenderTarget(null); renderer.render(postScene, postCam);
     } else renderer.render(scene, camera);
     raf = requestAnimationFrame(loop);
@@ -678,7 +699,7 @@ export function startScene({ push, back }) {
     back,
     dispose() {
       disposed = true; cancelAnimationFrame(raf); clearTimeout(snapTimer); ac.abort();
-      rt?.dispose(); pmrem.dispose(); renderer.dispose();
+      rt?.dispose(); maskRt?.dispose(); maskMat.dispose(); pmrem.dispose(); renderer.dispose();
       document.body.classList.remove("open", "detail", "hovering", "match");
     },
   };
