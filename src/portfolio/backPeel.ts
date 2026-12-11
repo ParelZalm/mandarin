@@ -210,9 +210,14 @@ export function startBackPeel(opts: { canvas: HTMLCanvasElement; slot: HTMLEleme
     arrow.renderOrder = 1; // over the skin (see MASK_GLSL)
     spot.add(arrow);
 
-    ready = true;
-    layout();
-    kick();
+    // compile the shaders off the main thread first (the rind's pores and noise take ANGLE about a second to
+    // translate on Windows; compiled on first draw, that froze the page just as the zoom into it started)
+    renderer.compileAsync(scene, camera).then(() => {
+      if (disposed) return;
+      ready = true;
+      layout();
+      kick();
+    });
   });
 
   /** Fit the scene to the canvas and the fruit to the slot. */
