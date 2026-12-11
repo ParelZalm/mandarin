@@ -120,10 +120,10 @@ export function startScene({ push, back }) {
       sh.fragmentShader = sh.fragmentShader.replace("#include <common>", "#include <common>\nuniform float uHi;\nuniform sampler2D uSpec;\nuniform sampler2D uRough;\nuniform float uSpecK;\nuniform float uTrans;\nuniform float uGlaze;\nuniform float uDiff;\nuniform float uGround;\nuniform float uOccH;\nuniform float uOccMin;\nvarying float vWY;\nvarying float vFlat;\nvarying vec2 vInner;\nuniform vec2 uDA;\nuniform vec2 uDB;\nuniform float uTM;")
         .replace(/vec2 uv = vec2\( dot\( x, normal \), dot\( y, normal \) \) \* 0\.495 \+ 0\.5;/, "vec2 uv = normal.xy * 0.495 + 0.5;")
         .replace("#include <map_fragment>",                // position-locked photo: the tile of whichever segment sat here in the video
-          // ...and the inner edge is the core's cream pith (as pithMaterial), fading into the flesh over the last ~2.5 mm
+          // ...and the inner edge is the core's cream pith (as pithMaterial), fading into the flesh over the last ~1.2 mm
           // of the flat sides. Coloured here: the atlas around that edge is too thin and patchy to survive mipmapping
           `diffuseColor *= mix(texture2D(map, vMapUv + uDA), texture2D(map, vMapUv + uDB), uTM);
-          float pith = max(smoothstep(-0.4, -0.75, vInner.x), smoothstep(0.0024, 0.0007, vInner.y));
+          float pith = max(smoothstep(-0.4, -0.75, vInner.x), smoothstep(0.0012, 0.00035, vInner.y));
           diffuseColor.rgb = mix(diffuseColor.rgb, diffuse * 0.42 * vec3(1.0, 0.93, 0.8), pith);`)
         .replace("#include <opaque_fragment>", `
           float gloss = 1.0 - texture2D(uRough, vMapUv).r;                 // wet vesicle domes, matte strands
