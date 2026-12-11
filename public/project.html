@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mandarin</title>
-<!-- project pages live inside the home page now (index.html?p=slug): this keeps old links working -->
-<script>location.replace("index.html" + location.search + location.hash);</script>
+<!-- project pages are projects/<slug>/ now: this keeps old project.html?p=<slug> links working -->
+<script>var p = new URLSearchParams(location.search).get("p"); location.replace(p ? "projects/" + encodeURIComponent(p) + "/" + location.hash : "./");</script>
 </head>
 <body style="background: #121113; color: #f4efe7; font-family: system-ui, sans-serif">
-<noscript><p><a href="index.html" style="color: inherit">Mandarin: selected work</a></p></noscript>
+<noscript><p><a href="./" style="color: inherit">Mandarin: selected work</a></p></noscript>
 </body>
 </html>

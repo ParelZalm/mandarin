@@ -1,0 +1,23 @@
+/* Play: scoped to .play-page so it never meets the portfolio styles after a client-side navigation. */
+.play-page { --line: rgba(255, 255, 255, 0.14); }
+.play-page #vignette { position: fixed; inset: 0; z-index: 1; pointer-events: none;
+  background: radial-gradient(ellipse 70% 65% at 50% 55%, rgba(18,17,19,0) 0%, rgba(18,17,19,0.55) 60%, rgba(18,17,19,0.96) 100%); }
+.play-page #glow { position: fixed; inset: 0; z-index: 0; pointer-events: none;
+  background: radial-gradient(ellipse 45% 40% at 50% 58%, rgba(120, 72, 30, 0.35), rgba(18,17,19,0) 70%); }
+.play-page canvas#gl { position: fixed; inset: 0; z-index: 2; width: 100%; height: 100%; display: block; touch-action: none; cursor: pointer; }
+body.peeling .play-page canvas#gl { cursor: crosshair; }
+.play-page .brand { position: fixed; z-index: 3; left: clamp(16px, 4vw, 48px); top: clamp(16px, 4vh, 40px); color: inherit; text-decoration: none; }
+.play-page .brand b { display: block; font-family: "Instrument Serif", serif; font-weight: 400; font-size: 28px; letter-spacing: 0.01em; }
+.play-page .brand span { color: var(--muted); font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; }
+.play-page .tools { position: fixed; z-index: 3; right: clamp(16px, 4vw, 48px); top: clamp(16px, 4vh, 40px); display: flex; gap: 10px; }
+.play-page .tools a, .play-page .tools button { font: inherit; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink);
+  background: rgba(26, 23, 21, 0.55); border: 1px solid var(--line); border-radius: 999px; padding: 9px 16px; cursor: pointer;
+  text-decoration: none; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); transition: background 0.2s, opacity 0.4s; }
+.play-page .tools a:hover, .play-page .tools button:hover { background: rgba(60, 50, 42, 0.7); }
+.play-page #reset { opacity: 0; pointer-events: none; }
+body.peeling .play-page #reset { opacity: 1; pointer-events: auto; }
+.play-page #hint { position: fixed; z-index: 3; left: 50%; bottom: clamp(16px, 4vh, 40px); transform: translateX(-50%); color: var(--muted);
+  font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; text-align: center; width: max-content;
+  max-width: calc(100vw - 32px); pointer-events: none; }
+.play-page #loading { position: fixed; z-index: 5; inset: 0; display: grid; place-items: center; color: var(--muted);
+  font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; transition: opacity 0.6s; pointer-events: none; }
