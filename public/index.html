@@ -114,7 +114,7 @@
     transition: opacity 0.35s ease, visibility 0s linear 0.35s; }
   body.detail #detail { opacity: 1; visibility: visible; transition: opacity 0.6s ease 0.7s, visibility 0s; }
   #detail::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
-    background: linear-gradient(to top, rgba(18,17,19,0.82) 0%, rgba(18,17,19,0.2) 55%, rgba(18,17,19,0.35) 100%); }
+    background: linear-gradient(to top, rgba(18,17,19,0.72) 0%, rgba(18,17,19,0.08) 55%, rgba(18,17,19,0.22) 100%); }
   #detail .d-head { position: sticky; top: 0; z-index: 2; padding: clamp(16px, 4vh, 40px) clamp(16px, 4vw, 48px); }
   #detail .back { color: var(--ink); text-decoration: none; display: inline-flex; flex-direction: column; }
   #detail .back b { font-family: "Instrument Serif", serif; font-weight: 400; font-size: 28px; }
@@ -766,13 +766,13 @@ function updateZoom(dt) {
   }
   Z.seg.mesh.updateWorldMatrix(true, false); Z.box.setFromObject(Z.seg.mesh).getCenter(Z.P);   // it may still be sliding
   const e = ease(Z.z);
-  camera.position.copy(tmp).lerp(Z.P, 0.93 * e);                              // right up to the flesh
+  camera.position.copy(tmp).lerp(Z.P, 0.86 * e);                              // right up to the flesh
   tmp.copy(AIM).lerp(Z.P, THREE.MathUtils.smoothstep(Z.z, 0, 0.7)); camera.lookAt(tmp); camera.updateMatrixWorld();
   postMat.uniforms.uAper.value = (postMat.userData.aper ?? 45) * (1 + 2 * e);   // the segment in focus, the fruit goes soft
-  postMat.uniforms.uMax.value = (postMat.userData.max ?? 9) * (1 + e);
-  const b = THREE.MathUtils.smoothstep(Z.z, 0.6, 1);                          // the texture shows, then blurs into a background
-  canvas.style.filter = b > 0 ? `blur(${(b * 12).toFixed(1)}px) brightness(${(1 - 0.38 * b).toFixed(3)}) saturate(${(1 + 0.1 * b).toFixed(3)})` : "";
-  canvas.style.transform = b > 0 ? `scale(${(1 + 0.05 * b).toFixed(4)})` : "";   // keeps the blurred edges off the screen
+  const b = THREE.MathUtils.smoothstep(Z.z, 0.6, 1);                          // the texture shows, then softens into a background
+  postMat.uniforms.uMax.value = (postMat.userData.max ?? 9) * (1 + e) * (1 - 0.92 * b);   // up close the flesh stays crisp
+  canvas.style.filter = b > 0 ? `blur(${(b * 1.5).toFixed(2)}px) brightness(${(1 - 0.22 * b).toFixed(3)}) saturate(${(1 + 0.08 * b).toFixed(3)})` : "";
+  canvas.style.transform = b > 0 ? `scale(${(1 + 0.015 * b).toFixed(4)})` : "";   // keeps the blurred edges off the screen
 }
 const cn = document.getElementById("cn"), ct = document.getElementById("ct");
 
