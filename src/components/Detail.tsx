@@ -60,7 +60,7 @@ export default function Detail() {
                   style={shot ? { backgroundImage: `url(${shot})` } : undefined} />
               </div>
             </main>
-            <Link className="d-next" href={`/projects/${slug(n)}/`}>
+            <Link className="d-next" href={`/projects/${slug(n)}`}>
               <span>Next project</span>
               <b>{`${n.title} →`}</b>
             </Link>

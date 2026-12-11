@@ -5,12 +5,12 @@ import { PROJECTS, makeImage, slug } from "./projects";
 
 /**
  * The portfolio scene: the peeled mandarin, turning, hover, opening a segment, and the zoom into a project page.
- * Started once by <Mandarin> (the portfolio layout, which stays mounted between / and /projects/<slug>/).
+ * Started once by <Mandarin> (the portfolio layout, which stays mounted between / and /projects/<slug>).
  * push(slug) asks the router for a project's address, back() for the way home; route(slug | null) is called on every
  * address change and plays the zoom to match it.
- * @param {{ base: string, push: (slug: string) => void, back: () => void }} opts
+ * @param {{ push: (slug: string) => void, back: () => void }} opts
  */
-export function startScene({ base, push, back }) {
+export function startScene({ push, back }) {
   /* ---------- renderer / scene ---------- */
   const canvas = document.getElementById("gl");
   const ac = new AbortController(), signal = ac.signal;   // every window listener goes when the scene does
@@ -59,7 +59,7 @@ export function startScene({ base, push, back }) {
       return vec2(sqrt(d1), sqrt(d2)); }`;
 
   // textures baked from the Blender material (colour with strands + inner membrane, roughness, normal) - shared atlas
-  const A = base + "/assets/";
+  const A = "/assets/";
   const TEX = { color: A + "seg_color.jpg", normal: A + "seg_normal.jpg", rough: A + "seg_rough.jpg", matcap: A + "matcap.png",
                 photo: true, gain: 2.858469555954583, atlas: [4, 3] };   // gain + atlas: public/assets/matcap.json
   const texLoader = new THREE.TextureLoader();
@@ -453,14 +453,14 @@ export function startScene({ base, push, back }) {
     stageTitle.textContent = p.title; fitTitle();
     story.querySelector(".meta").textContent = `${String(i + 1).padStart(2, "0")} · ${p.kind} · ${p.year}`;
     story.querySelector("p").textContent = p.copy;
-    const a = story.querySelector(".cta"); a.href = p.url || `${base}/projects/${slug(p)}/`; a.setAttribute("aria-label", `View project: ${p.title}`);
+    const a = story.querySelector(".cta"); a.href = p.url || `/projects/${slug(p)}`; a.setAttribute("aria-label", `View project: ${p.title}`);
   }
   document.getElementById("close").addEventListener("click", closeProject);
   story.querySelector(".prev").addEventListener("click", () => openProject(stepBy(-1)));
   story.querySelector(".next").addEventListener("click", () => openProject(stepBy(1)));
 
   /* ---------- project pages: zoom into the segment, keep it blurred behind the page; back zooms out ---------- */
-  // The page itself is a Next route (/projects/<slug>/) drawn over the canvas by <Detail>; this layout stays mounted, so
+  // The page itself is a Next route (/projects/<slug>) drawn over the canvas by <Detail>; this layout stays mounted, so
   // the router only changes the address and route() plays the zoom: in for a project, out again for home.
   const Z = { z: 0, zt: 0, seg: null, P: new THREE.Vector3(), box: new THREE.Box3(), still: 0 };   // 0 home .. 1 project page
   let want = null;                                 // the segment whose page should open once it is out and settled
