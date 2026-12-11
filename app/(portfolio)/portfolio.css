@@ -63,11 +63,10 @@ body.open #story { opacity: 1; pointer-events: auto; transform: none; transition
 #story .cta { color: var(--ink); text-decoration: none; font-family: "Instrument Serif", serif; font-size: 28px; line-height: 1;
   border-bottom: 1px solid rgba(244, 239, 231, 0.45); padding-bottom: 4px; transition: color 0.2s, border-color 0.2s; }
 #story .cta:hover { color: var(--accent); border-color: var(--accent); }
-#story .nav { display: flex; gap: 6px; }
-#story button, #close { all: unset; cursor: pointer; width: 34px; height: 34px; display: grid; place-items: center; border-radius: 99px;
+#close { all: unset; cursor: pointer; width: 34px; height: 34px; display: grid; place-items: center; border-radius: 99px;
   border: 1px solid rgba(255, 255, 255, 0.18); color: var(--ink); font-size: 14px; background: rgba(18, 17, 19, 0.25); }
-#story button:hover, #close:hover { border-color: rgba(255, 255, 255, 0.45); }
-#story button:focus-visible, #story .cta:focus-visible, #close:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+#close:hover { border-color: rgba(255, 255, 255, 0.45); }
+#story .cta:focus-visible, #close:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 #close { position: fixed; z-index: 4; top: clamp(16px, 4vh, 40px); right: clamp(16px, 4vw, 48px); opacity: 0; pointer-events: none;
   transition: opacity 0.4s ease; }
 body.open #close { opacity: 1; pointer-events: auto; transition-delay: 0.3s; }

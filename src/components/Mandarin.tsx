@@ -64,10 +64,6 @@ export default function Mandarin() {
         <div className="meta" />
         <p />
         <div className="row">
-          <div className="nav">
-            <button className="prev" aria-label="Previous project">←</button>
-            <button className="next" aria-label="Next project">→</button>
-          </div>
           <a className="cta" href="#">View project →</a>
         </div>
       </section>

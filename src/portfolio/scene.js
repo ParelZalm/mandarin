@@ -456,8 +456,6 @@ export function startScene({ push, back }) {
     const a = story.querySelector(".cta"); a.href = p.url || `/projects/${slug(p)}`; a.setAttribute("aria-label", `View project: ${p.title}`);
   }
   document.getElementById("close").addEventListener("click", closeProject);
-  story.querySelector(".prev").addEventListener("click", () => openProject(stepBy(-1)));
-  story.querySelector(".next").addEventListener("click", () => openProject(stepBy(1)));
 
   /* ---------- project pages: zoom into the segment, keep it blurred behind the page; back zooms out ---------- */
   // The page itself is a Next route (/projects/<slug>) drawn over the canvas by <Detail>; this layout stays mounted, so
