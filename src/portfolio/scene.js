@@ -252,6 +252,7 @@ export function startScene({ push, back }) {
         segs.push({ mesh: o, rest: o.position.clone(), dir, angle: Math.atan2(dir.z, dir.x), hi: 0, o: 0, target: 0,
                     tile: parseInt(o.name.match(/(\d+)$/)[1]) - 1 });
         o.geometry.computeBoundingBox(); box.union(o.geometry.boundingBox.clone().applyMatrix4(rest));
+        Object.assign(segs[segs.length - 1], { restQ: o.quaternion.clone(), centre: o.geometry.boundingBox.getCenter(new THREE.Vector3()) });
       } else {
         o.material = pithMaterial(rest, o.name.includes("membrane"));
       }
@@ -373,6 +374,11 @@ export function startScene({ push, back }) {
   /* ---------- pointer / wheel / keys ---------- */
   const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
   let down = null, dragging = false, lastX = 0, lastT = 0;
+  // the open segment turns on its own centre towards the mouse (-1..1 either way, relative to where it sits on screen)
+  const mouse = { x: 0, y: 0, seen: false }, tilt = new THREE.Vector2(), tiltT = new THREE.Vector2();
+  const qP = new THREE.Quaternion(), qT = new THREE.Quaternion(), qT2 = new THREE.Quaternion(), tAx = new THREE.Vector3(), tV = new THREE.Vector3(), tV2 = new THREE.Vector3();
+  let tiltAmt = 0;
+  window.addEventListener("pointermove", (e) => { mouse.x = e.clientX; mouse.y = e.clientY; mouse.seen = e.pointerType === "mouse" || e.pointerType === "pen"; }, { signal });
   function pick(e) {
     ndc.set((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
     ray.setFromCamera(ndc, camera);
@@ -596,11 +602,32 @@ export function startScene({ push, back }) {
 
     // open: once the turn has settled, the segment slides out of its slot to the right, like a page
     if (pendingOpen && Math.abs(rotTarget - rot) < 0.035) { pendingOpen.target = 1; pendingOpen = null; document.body.classList.add("open"); }
+    // tilt target: the mouse relative to the open segment's centre on screen (only for a mouse, and not while
+    // dragging or on the way into its page)
+    tiltAmt += ((openSeg && mouse.seen && !down && !inDetail() ? 1 : 0) - tiltAmt) * (1 - Math.exp(-dt * 4));
+    if (openSeg && mouse.seen) {
+      const W = window.innerWidth, H = window.innerHeight;
+      tV.copy(openSeg.centre); openSeg.mesh.localToWorld(tV); tV.project(camera);
+      tiltT.set(THREE.MathUtils.clamp((mouse.x - (tV.x * 0.5 + 0.5) * W) / (W * 0.3), -1, 1),
+                THREE.MathUtils.clamp((mouse.y - (-tV.y * 0.5 + 0.5) * H) / (H * 0.3), -1, 1));
+    } else tiltT.set(0, 0);
+    tilt.lerp(tiltT, 1 - Math.exp(-dt * 6));
     for (const s of segs) {
       s.hi += ((s === hovered ? 1 : 0) - s.hi) * (1 - Math.exp(-dt * 10));
       s.o = THREE.MathUtils.clamp(s.o + (s.target ? dt / 1.1 : -dt / 0.8), 0, 1);
       const e = ease(s.o);
       s.mesh.position.copy(s.rest).addScaledVector(s.dir, 0.003 * s.hi * (1 - e) + 0.031 * e);
+      const tk = e * tiltAmt;
+      if (tk > 1e-4 && !MATCH) {
+        // turn about camera up (mouse left/right) and camera right (up/down), around the segment's centre: the turn
+        // moves the centre, so move the segment back by as much
+        s.mesh.parent.getWorldQuaternion(qP).invert();
+        qT.setFromAxisAngle(tAx.copy(UPV).applyQuaternion(qP), tilt.x * 0.6 * tk)
+          .multiply(qT2.setFromAxisAngle(tAx.copy(RIGHT).applyQuaternion(qP), tilt.y * 0.45 * tk));
+        tV.copy(s.centre).multiply(s.mesh.scale).applyQuaternion(s.restQ);
+        s.mesh.quaternion.copy(qT).multiply(s.restQ);
+        s.mesh.position.add(tV).sub(tV2.copy(tV).applyQuaternion(qT));
+      } else if (!MATCH) s.mesh.quaternion.copy(s.restQ);
       s.mesh.material.userData.u.uHi.value = Math.max(s.hi, e * 0.35);
     }
     // open project: the fruit stays centre stage (desktop); on a phone it lifts a little to clear the text below
