@@ -94,9 +94,11 @@ export function startScene({ push, back }) {
     m.userData.u = u;
     m.onBeforeCompile = (sh) => {
       Object.assign(sh.uniforms, u);
-      sh.vertexShader = sh.vertexShader.replace("#include <common>", "#include <common>\nvarying float vWY;")
+      // vFlat: how much this is one of the segment's flat sides (their normals lie along its local x, the tangent)
+      sh.vertexShader = sh.vertexShader.replace("#include <common>", "#include <common>\nvarying float vWY;\nvarying float vFlat;")
+        .replace("#include <beginnormal_vertex>", "#include <beginnormal_vertex>\n  vFlat = abs(normalize(objectNormal).x);")
         .replace("#include <project_vertex>", "#include <project_vertex>\n  vWY = (modelMatrix * vec4(transformed, 1.0)).y;");
-      sh.fragmentShader = sh.fragmentShader.replace("#include <common>", "#include <common>\nuniform float uHi;\nuniform sampler2D uSpec;\nuniform sampler2D uRough;\nuniform float uSpecK;\nuniform float uTrans;\nuniform float uGlaze;\nuniform float uDiff;\nuniform float uGround;\nuniform float uOccH;\nuniform float uOccMin;\nvarying float vWY;\nuniform vec2 uDA;\nuniform vec2 uDB;\nuniform float uTM;")
+      sh.fragmentShader = sh.fragmentShader.replace("#include <common>", "#include <common>\nuniform float uHi;\nuniform sampler2D uSpec;\nuniform sampler2D uRough;\nuniform float uSpecK;\nuniform float uTrans;\nuniform float uGlaze;\nuniform float uDiff;\nuniform float uGround;\nuniform float uOccH;\nuniform float uOccMin;\nvarying float vWY;\nvarying float vFlat;\nuniform vec2 uDA;\nuniform vec2 uDB;\nuniform float uTM;")
         .replace(/vec2 uv = vec2\( dot\( x, normal \), dot\( y, normal \) \) \* 0\.495 \+ 0\.5;/, "vec2 uv = normal.xy * 0.495 + 0.5;")
         .replace("#include <map_fragment>",                // position-locked photo: the tile of whichever segment sat here in the video
           "diffuseColor *= mix(texture2D(map, vMapUv + uDA), texture2D(map, vMapUv + uDB), uTM);")
@@ -113,6 +115,10 @@ export function startScene({ push, back }) {
           outgoingLight = mix(outgoingLight, diffuseColor.rgb * 0.55, 0.18 * uTrans)              // softer, flatter shading
                         + diffuseColor.rgb * vec3(1.0, 0.6, 0.22) * uTrans * (0.10 + 0.45 * thin);  // inner orange glow
           outgoingLight = mix(outgoingLight, alb * 0.6, 0.35 * (1.0 - org) * uDiff);   // yellows: flatter, diffuse
+          // a flat side seen edge-on is the inside of a seam between two segments: there the eye meets the pale
+          // membrane, not the cut flesh the side's texture shows (that would draw a saturated orange line)
+          float seam = smoothstep(0.8, 0.95, vFlat) * smoothstep(0.45, 0.85, 1.0 - abs(nMac.z));
+          outgoingLight = mix(outgoingLight, vec3(0.9, 0.78, 0.6) * (0.3 + 0.5 * matcapColor.r), 0.75 * seam);
           outgoingLight *= mix(uOccMin, 1.0, smoothstep(0.0, uOccH, vWY - uGround));      // ground occlusion: soft dark bottom
           float rimL = pow(1.0 - abs(normal.z), 2.0);
           outgoingLight *= 1.0 + 0.16 * uHi;
