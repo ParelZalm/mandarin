@@ -381,7 +381,11 @@ export function startScene({ push, back }) {
   const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
   let down = null, dragging = false, lastX = 0, lastT = 0;
   // the open segment turns on its own centre towards the mouse (-1..1 either way, relative to where it sits on screen)
-  const mouse = { x: 0, y: 0, seen: false }, tilt = new THREE.Vector2(), tiltT = new THREE.Vector2();
+  // It hangs on a spring rather than following exactly: it lags a moving mouse, a flick throws it further, and
+  // when the mouse stops it swings past and settles, rolling a little as it swings.
+  const mouse = { x: 0, y: 0, px: NaN, py: NaN, seen: false };
+  const tilt = new THREE.Vector2(), tiltT = new THREE.Vector2(), tiltV = new THREE.Vector2(), qT3 = new THREE.Quaternion();
+  const TILT_K = 55, TILT_C = 2 * 0.4 * Math.sqrt(TILT_K), TILT_FLICK = 5; // stiffness, damping (about 25% overshoot), flick kick
   const qP = new THREE.Quaternion(), qT = new THREE.Quaternion(), qT2 = new THREE.Quaternion(), tAx = new THREE.Vector3(), tV = new THREE.Vector3(), tV2 = new THREE.Vector3();
   let tiltAmt = 0;
   window.addEventListener("pointermove", (e) => { mouse.x = e.clientX; mouse.y = e.clientY; mouse.seen = e.pointerType === "mouse" || e.pointerType === "pen"; }, { signal });
@@ -616,8 +620,21 @@ export function startScene({ push, back }) {
       tV.copy(openSeg.centre); openSeg.mesh.localToWorld(tV); tV.project(camera);
       tiltT.set(THREE.MathUtils.clamp((mouse.x - (tV.x * 0.5 + 0.5) * W) / (W * 0.3), -1, 1),
                 THREE.MathUtils.clamp((mouse.y - (-tV.y * 0.5 + 0.5) * H) / (H * 0.3), -1, 1));
-    } else tiltT.set(0, 0);
-    tilt.lerp(tiltT, 1 - Math.exp(-dt * 6));
+      // how far the mouse moved this frame, in the same units as the target: a fast move kicks the swing
+      if (!Number.isNaN(mouse.px) && tiltAmt > 0.01) {
+        tiltV.x += THREE.MathUtils.clamp((mouse.x - mouse.px) / (W * 0.3), -0.5, 0.5) * TILT_FLICK;
+        tiltV.y += THREE.MathUtils.clamp((mouse.y - mouse.py) / (H * 0.3), -0.5, 0.5) * TILT_FLICK;
+      }
+      mouse.px = mouse.x; mouse.py = mouse.y;
+    } else { tiltT.set(0, 0); mouse.px = NaN; }
+    // damped spring, in substeps so a slow frame can't blow it up
+    for (let left = Math.min(dt, 0.1); left > 1e-5; left -= 1 / 120) {
+      const h = Math.min(left, 1 / 120);
+      tiltV.x += (TILT_K * (tiltT.x - tilt.x) - TILT_C * tiltV.x) * h;
+      tiltV.y += (TILT_K * (tiltT.y - tilt.y) - TILT_C * tiltV.y) * h;
+      tilt.addScaledVector(tiltV, h);
+    }
+    tilt.clampScalar(-1.6, 1.6);
     for (const s of segs) {
       s.hi += ((s === hovered ? 1 : 0) - s.hi) * (1 - Math.exp(-dt * 10));
       s.o = THREE.MathUtils.clamp(s.o + (s.target ? dt / 1.1 : -dt / 0.8), 0, 1);
@@ -629,7 +646,9 @@ export function startScene({ push, back }) {
         // moves the centre, so move the segment back by as much
         s.mesh.parent.getWorldQuaternion(qP).invert();
         qT.setFromAxisAngle(tAx.copy(UPV).applyQuaternion(qP), tilt.x * 0.6 * tk)
-          .multiply(qT2.setFromAxisAngle(tAx.copy(RIGHT).applyQuaternion(qP), tilt.y * 0.45 * tk));
+          .multiply(qT2.setFromAxisAngle(tAx.copy(RIGHT).applyQuaternion(qP), tilt.y * 0.45 * tk))
+          .multiply(qT3.setFromAxisAngle(tAx.crossVectors(RIGHT, UPV).applyQuaternion(qP),
+            THREE.MathUtils.clamp(-tiltV.x * 0.04, -0.25, 0.25) * tk));
         tV.copy(s.centre).multiply(s.mesh.scale).applyQuaternion(s.restQ);
         s.mesh.quaternion.copy(qT).multiply(s.restQ);
         s.mesh.position.add(tV).sub(tV2.copy(tV).applyQuaternion(qT));
