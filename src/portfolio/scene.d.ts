@@ -5,4 +5,4 @@ export type Scene = {
   back(): void;
   dispose(): void;
 };
-export function startScene(opts: { base: string; push: (slug: string) => void; back: () => void }): Scene;
+export function startScene(opts: { push: (slug: string) => void; back: () => void }): Scene;

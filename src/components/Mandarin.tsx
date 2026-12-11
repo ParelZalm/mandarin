@@ -3,7 +3,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef } from "react";
 import { current } from "@/portfolio/current";
-import { BASE, slugFromPath } from "@/portfolio/projects";
+import { slugFromPath } from "@/portfolio/projects";
 import { startScene } from "@/portfolio/scene";
 
 /** The mandarin menu: canvas + HUD. Starts the scene once and tells it about every address change. */
@@ -14,8 +14,7 @@ export default function Mandarin() {
 
   useEffect(() => {
     const scene = startScene({
-      base: BASE,
-      push: (slug) => router.push(`/projects/${slug}/`),
+      push: (slug) => router.push(`/projects/${slug}`),
       back: () => (moved.current > 1 ? history.back() : router.push("/")),
     });
     current.scene = scene;
@@ -27,7 +26,7 @@ export default function Mandarin() {
 
   useEffect(() => {
     const old = new URLSearchParams(location.search).get("p"); // old ?p=<slug> links: to the project's own address
-    if (pathname === "/" && old) return router.replace(`/projects/${encodeURIComponent(old)}/${location.hash}`);
+    if (pathname === "/" && old) return router.replace(`/projects/${encodeURIComponent(old)}${location.hash}`);
     moved.current++;
     current.scene?.route(slugFromPath(pathname));
   }, [pathname, router]);

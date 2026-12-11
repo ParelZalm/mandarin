@@ -16,9 +16,8 @@ export const PROJECTS: Project[] = [
 
 export const slug = (p: Project) => p.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 export const bySlug = (s: string | null | undefined) => PROJECTS.findIndex((p) => slug(p) === s);
-/** The project slug in a pathname like /projects/peel-co/, or null for any other page. */
+/** The project slug in a pathname like /projects/peel-co, or null for any other page. */
 export const slugFromPath = (path: string | null) => path?.match(/\/projects\/([^/]+)/)?.[1] ?? null;
-export const BASE = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
 // placeholder project imagery drawn on a canvas (swap for real screenshots); browser only
 export function makeImage(p: Project, i: number, w = 960, h = 600, backdrop = false): string {

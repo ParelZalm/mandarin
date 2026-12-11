@@ -1,4 +1,4 @@
-/* The portfolio: the mandarin menu (/) and the project pages (/projects/<slug>/) drawn over it. */
+/* The portfolio: the mandarin menu (/) and the project pages (/projects/<slug>) drawn over it. */
 /* background sneak peek of the current / hovered project */
 #peek { position: fixed; inset: -8%; z-index: 0; }
 .peek-layer { position: absolute; inset: 0; background-size: cover; background-position: center; opacity: 0;
