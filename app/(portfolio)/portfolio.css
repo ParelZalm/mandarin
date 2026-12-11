@@ -63,11 +63,10 @@ body.open #story { opacity: 1; pointer-events: auto; transform: none; transition
 #story .cta { color: var(--ink); text-decoration: none; font-family: "Instrument Serif", serif; font-size: 28px; line-height: 1;
   border-bottom: 1px solid rgba(244, 239, 231, 0.45); padding-bottom: 4px; transition: color 0.2s, border-color 0.2s; }
 #story .cta:hover { color: var(--accent); border-color: var(--accent); }
-#story .nav { display: flex; gap: 6px; }
-#story button, #close { all: unset; cursor: pointer; width: 34px; height: 34px; display: grid; place-items: center; border-radius: 99px;
+#close { all: unset; cursor: pointer; width: 34px; height: 34px; display: grid; place-items: center; border-radius: 99px;
   border: 1px solid rgba(255, 255, 255, 0.18); color: var(--ink); font-size: 14px; background: rgba(18, 17, 19, 0.25); }
-#story button:hover, #close:hover { border-color: rgba(255, 255, 255, 0.45); }
-#story button:focus-visible, #story .cta:focus-visible, #close:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+#close:hover { border-color: rgba(255, 255, 255, 0.45); }
+#story .cta:focus-visible, #close:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 #close { position: fixed; z-index: 4; top: clamp(16px, 4vh, 40px); right: clamp(16px, 4vw, 48px); opacity: 0; pointer-events: none;
   transition: opacity 0.4s ease; }
 body.open #close { opacity: 1; pointer-events: auto; transition-delay: 0.3s; }
@@ -94,9 +93,14 @@ body.detail #detail { opacity: 1; visibility: visible; transition: opacity 0.6s 
 #detail::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
   background: linear-gradient(to top, rgba(18,17,19,0.72) 0%, rgba(18,17,19,0.08) 55%, rgba(18,17,19,0.22) 100%); }
 #detail .d-head { position: sticky; top: 0; z-index: 2; padding: clamp(16px, 4vh, 40px) clamp(16px, 4vw, 48px); }
-#detail .back { color: var(--ink); text-decoration: none; display: inline-flex; flex-direction: column; }
-#detail .back b { font-family: "Instrument Serif", serif; font-weight: 400; font-size: 28px; }
-#detail .back span { color: var(--muted); font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; }
+#detail .back { position: relative; color: var(--ink); text-decoration: none; display: inline-flex; align-items: center; gap: 12px;
+  padding: 6px 10px 6px 0; }
+#detail .back b { font-family: "Instrument Serif", serif; font-weight: 400; font-size: 32px; line-height: 1;
+  /* --peel (0..1) is set by the back peel as its arrow comes over the word */
+  filter: blur(calc(var(--peel, 0) * 2.2px)); opacity: calc(1 - var(--peel, 0) * 0.55); }
+#detail .peel-slot { width: 30px; height: 30px; flex: none; }
+/* the mandarin and its peel are drawn here, over the link (which still takes the pointer) */
+#detail .peel-back { position: absolute; left: 0; top: 0; width: min(560px, 100vw); height: 170px; z-index: 3; pointer-events: none; }
 #detail .back:focus-visible, #detail .d-next:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
 #detail .d-hero { min-height: calc(88vh - 110px); display: flex; flex-direction: column; justify-content: flex-end;
   padding: 0 clamp(16px, 4vw, 48px) clamp(16px, 5vh, 56px); }

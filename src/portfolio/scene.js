@@ -81,6 +81,23 @@ export function startScene({ push, back }) {
     const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
   }
   const SHARED = { uGround: { value: 0 }, uOccH: { value: 0.2 }, uOccMin: { value: hp("om", 1) } };   // ground height / occlusion height, shared by all segments
+  /** Per vertex: how far (m) it is from the segment's inner edge, the faces that point at the core (local -y). The edge
+   *  curves, so the pith cream can't go by local y alone. Only points near the inside are measured (others: 1). */
+  function innerDistance(g) {
+    const p = g.attributes.position, n = g.attributes.normal, edge = [], d = new Float32Array(p.count).fill(1);
+    for (let k = 0; k < p.count; k++) if (n.getY(k) < -0.6) edge.push(p.getX(k), p.getY(k), p.getZ(k));
+    for (let k = 0; k < p.count; k++) {
+      const x = p.getX(k), y = p.getY(k), z = p.getZ(k);
+      if (y > -0.003) continue;
+      let best = 1;
+      for (let j = 0; j < edge.length; j += 3) {
+        const dx = x - edge[j], dy = y - edge[j + 1], dz = z - edge[j + 2], q = dx * dx + dy * dy + dz * dz;
+        if (q < best) best = q;
+      }
+      d[k] = Math.sqrt(best);
+    }
+    g.setAttribute("aInner", new THREE.BufferAttribute(d, 1));
+  }
   function matcapSegmentMaterial() {      // the video's own lighting: albedo x matcap(view normal) x gain, no re-lighting
     segTex ||= { map: loadTex(TEX.color, true), matcap: loadTex(TEX.matcap, true), normalMap: loadTex(TEX.normal, false),
                  rough: loadTex(TEX.rough, false), spec: specMatcap() };
@@ -94,12 +111,20 @@ export function startScene({ push, back }) {
     m.userData.u = u;
     m.onBeforeCompile = (sh) => {
       Object.assign(sh.uniforms, u);
-      sh.vertexShader = sh.vertexShader.replace("#include <common>", "#include <common>\nvarying float vWY;")
+      // vFlat: how much this is one of the segment's flat sides (their normals lie along its local x, the tangent)
+      // vInner: the local y of the normal (the inner edge, where the segment meets the core, faces -y) and the distance
+      // to that edge (aInner, see innerDistance)
+      sh.vertexShader = sh.vertexShader.replace("#include <common>", "#include <common>\nvarying float vWY;\nvarying float vFlat;\nattribute float aInner;\nvarying vec2 vInner;")
+        .replace("#include <beginnormal_vertex>", "#include <beginnormal_vertex>\n  vFlat = abs(normalize(objectNormal).x);\n  vInner = vec2(normalize(objectNormal).y, aInner);")
         .replace("#include <project_vertex>", "#include <project_vertex>\n  vWY = (modelMatrix * vec4(transformed, 1.0)).y;");
-      sh.fragmentShader = sh.fragmentShader.replace("#include <common>", "#include <common>\nuniform float uHi;\nuniform sampler2D uSpec;\nuniform sampler2D uRough;\nuniform float uSpecK;\nuniform float uTrans;\nuniform float uGlaze;\nuniform float uDiff;\nuniform float uGround;\nuniform float uOccH;\nuniform float uOccMin;\nvarying float vWY;\nuniform vec2 uDA;\nuniform vec2 uDB;\nuniform float uTM;")
+      sh.fragmentShader = sh.fragmentShader.replace("#include <common>", "#include <common>\nuniform float uHi;\nuniform sampler2D uSpec;\nuniform sampler2D uRough;\nuniform float uSpecK;\nuniform float uTrans;\nuniform float uGlaze;\nuniform float uDiff;\nuniform float uGround;\nuniform float uOccH;\nuniform float uOccMin;\nvarying float vWY;\nvarying float vFlat;\nvarying vec2 vInner;\nuniform vec2 uDA;\nuniform vec2 uDB;\nuniform float uTM;")
         .replace(/vec2 uv = vec2\( dot\( x, normal \), dot\( y, normal \) \) \* 0\.495 \+ 0\.5;/, "vec2 uv = normal.xy * 0.495 + 0.5;")
         .replace("#include <map_fragment>",                // position-locked photo: the tile of whichever segment sat here in the video
-          "diffuseColor *= mix(texture2D(map, vMapUv + uDA), texture2D(map, vMapUv + uDB), uTM);")
+          // ...and the inner edge is the core's cream pith (as pithMaterial), fading into the flesh over the last ~1.2 mm
+          // of the flat sides. Coloured here: the atlas around that edge is too thin and patchy to survive mipmapping
+          `diffuseColor *= mix(texture2D(map, vMapUv + uDA), texture2D(map, vMapUv + uDB), uTM);
+          float pith = max(smoothstep(-0.4, -0.75, vInner.x), smoothstep(0.0012, 0.00035, vInner.y));
+          diffuseColor.rgb = mix(diffuseColor.rgb, diffuse * 0.42 * vec3(1.0, 0.93, 0.8), pith);`)
         .replace("#include <opaque_fragment>", `
           float gloss = 1.0 - texture2D(uRough, vMapUv).r;                 // wet vesicle domes, matte strands
           vec3 nMac = normalize(vNormal);                                    // smooth surface normal (no cell relief)
@@ -113,6 +138,10 @@ export function startScene({ push, back }) {
           outgoingLight = mix(outgoingLight, diffuseColor.rgb * 0.55, 0.18 * uTrans)              // softer, flatter shading
                         + diffuseColor.rgb * vec3(1.0, 0.6, 0.22) * uTrans * (0.10 + 0.45 * thin);  // inner orange glow
           outgoingLight = mix(outgoingLight, alb * 0.6, 0.35 * (1.0 - org) * uDiff);   // yellows: flatter, diffuse
+          // a flat side seen edge-on is the inside of a seam between two segments: there the eye meets the pale
+          // membrane, not the cut flesh the side's texture shows (that would draw a saturated orange line)
+          float seam = smoothstep(0.8, 0.95, vFlat) * smoothstep(0.45, 0.85, 1.0 - abs(nMac.z));
+          outgoingLight = mix(outgoingLight, vec3(0.9, 0.78, 0.6) * (0.3 + 0.5 * matcapColor.r), 0.75 * seam);
           outgoingLight *= mix(uOccMin, 1.0, smoothstep(0.0, uOccH, vWY - uGround));      // ground occlusion: soft dark bottom
           float rimL = pow(1.0 - abs(normal.z), 2.0);
           outgoingLight *= 1.0 + 0.16 * uHi;
@@ -247,11 +276,13 @@ export function startScene({ push, back }) {
           for (let k = 0; k < uv.count; k++) uv.setXY(k, (uv.getX(k) + (i % co)) / co, (uv.getY(k) + Math.floor(i / co)) / ro);
           uv.needsUpdate = true;
         }
+        innerDistance(o.geometry);
         o.scale.x *= +(location.hash.match(/gap=([0-9.]+)/)?.[1] ?? 1);   // local x = tangent: close the seams like the video
         o.material = TEX && o.geometry.attributes.uv ? (TEX.matcap && !/lit/.test(location.hash) ? matcapSegmentMaterial() : bakedSegmentMaterial()) : segmentMaterial(rest, segs.length * 7.31);
         segs.push({ mesh: o, rest: o.position.clone(), dir, angle: Math.atan2(dir.z, dir.x), hi: 0, o: 0, target: 0,
                     tile: parseInt(o.name.match(/(\d+)$/)[1]) - 1 });
         o.geometry.computeBoundingBox(); box.union(o.geometry.boundingBox.clone().applyMatrix4(rest));
+        Object.assign(segs[segs.length - 1], { restQ: o.quaternion.clone(), centre: o.geometry.boundingBox.getCenter(new THREE.Vector3()) });
       } else {
         o.material = pithMaterial(rest, o.name.includes("membrane"));
       }
@@ -309,43 +340,51 @@ export function startScene({ push, back }) {
   window.addEventListener("resize", resize, { signal });
 
   /* ---------- depth of field (post) ---------- */
+  // The fruit is focused on its front and goes soft away from it. An open segment stays clean: it is drawn
+  // into a mask (white = how far it has slid out) and the post pass leaves masked pixels sharp and doesn't
+  // let them spread blur onto their neighbours.
   const postScene = new THREE.Scene(), postCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   const postMat = new THREE.ShaderMaterial({
-    uniforms: { tCol: { value: null }, tDep: { value: null }, uTexel: { value: new THREE.Vector2() }, uNear: { value: camera.near },
+    uniforms: { tCol: { value: null }, tDep: { value: null }, tMask: { value: null }, uMaskOn: { value: 0 },
+                uTexel: { value: new THREE.Vector2() }, uNear: { value: camera.near },
                 uFar: { value: camera.far }, uFocus: { value: 4 }, uAper: { value: 45 }, uMax: { value: 9 } },
     vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
     fragmentShader: `
-      uniform sampler2D tCol; uniform sampler2D tDep; uniform vec2 uTexel;
+      uniform sampler2D tCol; uniform sampler2D tDep; uniform sampler2D tMask; uniform float uMaskOn; uniform vec2 uTexel;
       uniform float uNear; uniform float uFar; uniform float uFocus; uniform float uAper; uniform float uMax;
       varying vec2 vUv;
       float vz(vec2 uv) { float z = texture2D(tDep, uv).x * 2.0 - 1.0; return 2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear)); }
       float coc(float z) { return clamp(abs(z - uFocus) / z * uAper, 0.0, uMax); }    // blur radius in pixels (thin lens)
+      float mk(vec2 uv) { return uMaskOn > 0.5 ? texture2D(tMask, uv).r : 0.0; }
       void main() {
         float cz = vz(vUv), cc = coc(cz);
         vec4 acc = texture2D(tCol, vUv); float ws = 1.0;
         for (int i = 0; i < 48; i++) {                          // golden-angle disc, scatter-as-gather
           float fi = float(i) + 0.5, r = sqrt(fi / 48.0) * uMax, a = fi * 2.39996323;
           vec2 suv = vUv + vec2(cos(a), sin(a)) * r * uTexel;
-          float sz = vz(suv), w = smoothstep(r - 1.0, r + 0.5, coc(sz));   // this sample's blur disc reaches us
+          float sz = vz(suv), w = smoothstep(r - 1.0, r + 0.5, coc(sz) * (1.0 - mk(suv)));   // this sample's blur disc reaches us
           if (sz > cz + 0.02) w *= smoothstep(r - 1.0, r + 0.5, cc);       // background never smears over a sharper front
           acc += texture2D(tCol, suv) * w; ws += w;
         }
-        gl_FragColor = acc / ws;
+        gl_FragColor = mix(acc / ws, texture2D(tCol, vUv), mk(vUv));
       }`,
     depthTest: false, depthWrite: false, blending: THREE.NoBlending, toneMapped: false });
   postScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), postMat));
-  let rt = null;
+  let rt = null, maskRt = null;
+  const maskMat = new THREE.MeshBasicMaterial({ toneMapped: false }), clearC = new THREE.Color();
   function sizePost() {
     if (/nodof/.test(location.hash)) return;
     const v = renderer.getDrawingBufferSize(new THREE.Vector2()), pr = renderer.getPixelRatio();
-    rt?.dispose();
+    rt?.dispose(); maskRt?.dispose();
+    maskRt = new THREE.WebGLRenderTarget(v.x, v.y, { samples: 4 });   // multisampled, so its edge matches the picture's
+    postMat.uniforms.tMask.value = maskRt.texture;
     rt = new THREE.WebGLRenderTarget(v.x, v.y, { samples: 4, depthTexture: new THREE.DepthTexture(v.x, v.y) });
     rt.isXRRenderTarget = true;                                 // three then tone-maps + sRGB-encodes exactly as it does on screen
     rt.texture.colorSpace = THREE.SRGBColorSpace; rt.texture.internalFormat = "RGBA8";   // ...and the bytes are stored as-is
     postMat.uniforms.tCol.value = rt.texture; postMat.uniforms.tDep.value = rt.depthTexture;
     postMat.uniforms.uTexel.value.set(1 / v.x, 1 / v.y);
-    postMat.uniforms.uAper.value = postMat.userData.aper = hp("dof", 1.6) * 45 * pr * v.y / (900 * pr);
-    postMat.uniforms.uMax.value = postMat.userData.max = 9 * pr * v.y / (900 * pr);
+    postMat.uniforms.uAper.value = postMat.userData.aper = hp("dof", 2.1) * 45 * pr * v.y / (900 * pr);
+    postMat.uniforms.uMax.value = postMat.userData.max = 11 * pr * v.y / (900 * pr);
   }
 
 
@@ -373,6 +412,15 @@ export function startScene({ push, back }) {
   /* ---------- pointer / wheel / keys ---------- */
   const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
   let down = null, dragging = false, lastX = 0, lastT = 0;
+  // the open segment floats: moving the mouse pushes it round its own centre (in the direction of the move,
+  // harder the faster), it drifts on with little resistance, then a weak pull rewinds it to where it sat,
+  // dipping a little past before it comes to rest. Units: 1 = 30% of the screen's width/height of mouse travel.
+  const mouse = { x: 0, y: 0, px: NaN, py: NaN, seen: false };
+  const tilt = new THREE.Vector2(), tiltV = new THREE.Vector2(), qT3 = new THREE.Quaternion();
+  const TILT_K = 2.5, TILT_C = 1.75, TILT_PUSH = 1.3; // pull back to rest, drag (about 10% dip past rest), push per unit of travel
+  const qP = new THREE.Quaternion(), qT = new THREE.Quaternion(), qT2 = new THREE.Quaternion(), tAx = new THREE.Vector3(), tV = new THREE.Vector3(), tV2 = new THREE.Vector3();
+  let tiltAmt = 0;
+  window.addEventListener("pointermove", (e) => { mouse.x = e.clientX; mouse.y = e.clientY; mouse.seen = e.pointerType === "mouse" || e.pointerType === "pen"; }, { signal });
   function pick(e) {
     ndc.set((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
     ray.setFromCamera(ndc, camera);
@@ -456,8 +504,6 @@ export function startScene({ push, back }) {
     const a = story.querySelector(".cta"); a.href = p.url || `/projects/${slug(p)}`; a.setAttribute("aria-label", `View project: ${p.title}`);
   }
   document.getElementById("close").addEventListener("click", closeProject);
-  story.querySelector(".prev").addEventListener("click", () => openProject(stepBy(-1)));
-  story.querySelector(".next").addEventListener("click", () => openProject(stepBy(1)));
 
   /* ---------- project pages: zoom into the segment, keep it blurred behind the page; back zooms out ---------- */
   // The page itself is a Next route (/projects/<slug>) drawn over the canvas by <Detail>; this layout stays mounted, so
@@ -575,6 +621,18 @@ export function startScene({ push, back }) {
   }
   if (MATCH) document.body.classList.add("match");
   const SOLO = location.hash.match(/solo=(\d+)/)?.[1];
+  function drawMask() {
+    const out = segs.filter((s) => s.o > 0);
+    postMat.uniforms.uMaskOn.value = out.length ? 1 : 0;
+    if (!out.length) return;
+    renderer.getClearColor(clearC); const ca = renderer.getClearAlpha(), ac = renderer.autoClear;
+    renderer.setRenderTarget(maskRt); renderer.setClearColor(0x000000, 1); renderer.clear(); renderer.autoClear = false;
+    for (const s of out) {
+      const m = s.mesh.material; maskMat.color.setScalar(ease(s.o)); maskMat.side = m.side;
+      s.mesh.material = maskMat; renderer.render(s.mesh, camera); s.mesh.material = m;
+    }
+    renderer.autoClear = ac; renderer.setClearColor(clearC, ca);
+  }
   function loop() {
     if (disposed) return;
     if (!SOLO) update(Math.min(clock.getDelta(), 0.05));
@@ -587,6 +645,7 @@ export function startScene({ push, back }) {
       const home = camera.position.distanceTo(focusP) - fruitR * hp("ff", 0.55);
       postMat.uniforms.uFocus.value = Z.seg ? THREE.MathUtils.lerp(home, Math.max(0.05, Z.box.distanceToPoint(camera.position)), ease(Z.z)) : home;
       renderer.setRenderTarget(rt); renderer.render(scene, camera);
+      drawMask();
       renderer.setRenderTarget(null); renderer.render(postScene, postCam);
     } else renderer.render(scene, camera);
     raf = requestAnimationFrame(loop);
@@ -598,11 +657,41 @@ export function startScene({ push, back }) {
 
     // open: once the turn has settled, the segment slides out of its slot to the right, like a page
     if (pendingOpen && Math.abs(rotTarget - rot) < 0.035) { pendingOpen.target = 1; pendingOpen = null; document.body.classList.add("open"); }
+    // only for a mouse, and not while dragging or on the way into its page
+    tiltAmt += ((openSeg && mouse.seen && !down && !inDetail() ? 1 : 0) - tiltAmt) * (1 - Math.exp(-dt * 4));
+    if (openSeg && mouse.seen && !Number.isNaN(mouse.px) && tiltAmt > 0.01) {
+      const W = window.innerWidth, H = window.innerHeight;
+      tiltV.x += THREE.MathUtils.clamp((mouse.x - mouse.px) / (W * 0.3), -0.5, 0.5) * TILT_PUSH;
+      tiltV.y += THREE.MathUtils.clamp((mouse.y - mouse.py) / (H * 0.3), -0.5, 0.5) * TILT_PUSH;
+      tiltV.clampScalar(-4, 4);
+    }
+    if (openSeg && mouse.seen) { mouse.px = mouse.x; mouse.py = mouse.y; } else mouse.px = NaN;
+    // pull back + drag, in substeps so a slow frame can't blow it up
+    for (let left = Math.min(dt, 0.1); left > 1e-5; left -= 1 / 120) {
+      const h = Math.min(left, 1 / 120);
+      tiltV.x -= (TILT_K * tilt.x + TILT_C * tiltV.x) * h;
+      tiltV.y -= (TILT_K * tilt.y + TILT_C * tiltV.y) * h;
+      tilt.addScaledVector(tiltV, h);
+    }
     for (const s of segs) {
       s.hi += ((s === hovered ? 1 : 0) - s.hi) * (1 - Math.exp(-dt * 10));
       s.o = THREE.MathUtils.clamp(s.o + (s.target ? dt / 1.1 : -dt / 0.8), 0, 1);
       const e = ease(s.o);
       s.mesh.position.copy(s.rest).addScaledVector(s.dir, 0.003 * s.hi * (1 - e) + 0.031 * e);
+      const tk = e * tiltAmt;
+      if (tk > 1e-4 && !MATCH) {
+        // turn about camera up (mouse left/right) and camera right (up/down), around the segment's centre: the turn
+        // moves the centre, so move the segment back by as much
+        s.mesh.parent.getWorldQuaternion(qP).invert();
+        // (tanh: a soft cap, so circling the mouse can't wind it right round)
+        qT.setFromAxisAngle(tAx.copy(UPV).applyQuaternion(qP), Math.tanh(tilt.x * 0.6) * 1.1 * tk)
+          .multiply(qT2.setFromAxisAngle(tAx.copy(RIGHT).applyQuaternion(qP), Math.tanh(tilt.y * 0.45) * 0.8 * tk))
+          .multiply(qT3.setFromAxisAngle(tAx.crossVectors(RIGHT, UPV).applyQuaternion(qP),
+            THREE.MathUtils.clamp(-tiltV.x * 0.08, -0.2, 0.2) * tk));
+        tV.copy(s.centre).multiply(s.mesh.scale).applyQuaternion(s.restQ);
+        s.mesh.quaternion.copy(qT).multiply(s.restQ);
+        s.mesh.position.add(tV).sub(tV2.copy(tV).applyQuaternion(qT));
+      } else if (!MATCH) s.mesh.quaternion.copy(s.restQ);
       s.mesh.material.userData.u.uHi.value = Math.max(s.hi, e * 0.35);
     }
     // open project: the fruit stays centre stage (desktop); on a phone it lifts a little to clear the text below
@@ -634,7 +723,7 @@ export function startScene({ push, back }) {
     back,
     dispose() {
       disposed = true; cancelAnimationFrame(raf); clearTimeout(snapTimer); ac.abort();
-      rt?.dispose(); pmrem.dispose(); renderer.dispose();
+      rt?.dispose(); maskRt?.dispose(); maskMat.dispose(); pmrem.dispose(); renderer.dispose();
       document.body.classList.remove("open", "detail", "hovering", "match");
     },
   };
