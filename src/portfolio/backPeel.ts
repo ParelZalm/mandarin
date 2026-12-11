@@ -141,12 +141,31 @@ const smooth = (t: number) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
 const easeInOut = (t: number) => (t <= 0 ? 0 : t >= 1 ? 1 : t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 
 export type BackPeel = {
+  /** Put the canvas in host, drawing the fruit at slot and blurring word as the arrow comes over it. */
+  attach(host: HTMLElement, slot: HTMLElement, word: HTMLElement): void;
+  detach(): void;
   hover(on: boolean): void;
   dispose(): void;
 };
 
-export function startBackPeel(opts: { canvas: HTMLCanvasElement; slot: HTMLElement; word: HTMLElement; assets: string }): BackPeel {
-  const { canvas, slot, word, assets } = opts;
+let shared: BackPeel | null = null;
+/** The one back peel of the page. It lives as long as the page does: setting it up (a WebGL context, the model, its
+ *  textures, compiling its shaders) costs ~100 ms of main thread, so it is made once, ahead of time (see
+ *  preloadBackPeel), and every project page's back link borrows it, instead of each making its own just as the zoom
+ *  into the page starts, where that showed as a stutter. */
+export function backPeel(): BackPeel {
+  return (shared ??= startBackPeel(`${location.origin}/assets/`));
+}
+/** Make the back peel while the visitor is still looking at the home page. */
+export function preloadBackPeel() {
+  backPeel();
+}
+
+function startBackPeel(assets: string): BackPeel {
+  const canvas = document.createElement("canvas");
+  canvas.className = "peel-back";
+  canvas.setAttribute("aria-hidden", "true");
+  let slot: HTMLElement | null = null, word: HTMLElement | null = null;
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -174,7 +193,7 @@ export function startBackPeel(opts: { canvas: HTMLCanvasElement; slot: HTMLEleme
   let R0 = 1, L = 1, k = 0.01, rollDist = 0, NU = 0, NV = 0;
   let arrow: THREE.Mesh, uRow = new Float32Array(0), latCol = new Float32Array(0), rCol = new Float32Array(0);
 
-  loadFruit(assets, renderer).then((f) => {
+  loadFruit(assets, renderer, { small: true }).then((f) => {
     if (disposed) return;
     fruitInner.add(f.root);
     fruitInner.position.y = -f.shape.cy;
@@ -220,11 +239,16 @@ export function startBackPeel(opts: { canvas: HTMLCanvasElement; slot: HTMLEleme
     });
   });
 
+  const tmpSize = new THREE.Vector2();
   /** Fit the scene to the canvas and the fruit to the slot. */
   function layout() {
-    const cr = canvas.getBoundingClientRect(), W = Math.max(1, cr.width), H = Math.max(1, cr.height);
-    renderer.setSize(W, H, false);
-    if (!ready) return;
+    // detached, size it as it will be (portfolio.css: min(560px, 100vw) x 170px): resizing a WebGL canvas
+    // reallocates its buffers, a GPU stall that would land just as the zoom into a project starts
+    const cr = canvas.getBoundingClientRect();
+    const W = canvas.isConnected ? Math.max(1, cr.width) : Math.min(560, innerWidth), H = canvas.isConnected ? Math.max(1, cr.height) : 170;
+    const size = renderer.getSize(tmpSize);
+    if (size.x !== W || size.y !== H) renderer.setSize(W, H, false);
+    if (!ready || !slot) return;
     const sr = slot.getBoundingClientRect();
     k = (2 * R0) / Math.max(8, sr.height); // world units per CSS pixel
     Object.assign(camera, { left: 0, right: W * k, top: 0, bottom: -H * k });
@@ -248,7 +272,7 @@ export function startBackPeel(opts: { canvas: HTMLCanvasElement; slot: HTMLEleme
     const roll = easeInOut((p - FEED_END) / (1 - FEED_END));
     // the word steps back (blurs and fades) as the arrow comes over it
     const over = easeInOut(p / FEED_END).toFixed(3);
-    if (over !== word.style.getPropertyValue("--peel")) word.style.setProperty("--peel", over);
+    if (word && over !== word.style.getPropertyValue("--peel")) word.style.setProperty("--peel", over);
     qSpin.setFromAxisAngle(Y, a / R0); // fruit longitude u lands at u - a/R0 (0 = facing us)
     fruitG.quaternion.copy(qRoll.setFromAxisAngle(Z, (roll * rollDist) / R0)).multiply(qSpin);
     fruitG.position.set(-roll * rollDist, 0, 0);
@@ -309,7 +333,7 @@ export function startBackPeel(opts: { canvas: HTMLCanvasElement; slot: HTMLEleme
     mouse.y += (mouse.ty - mouse.y) * (1 - Math.exp(-6 * dt));
     lean.rotation.set(mouse.y * 0.35, mouse.x * 0.45, 0);
     // only while the project page shows (the canvas lives in it, and it is hidden on the way home)
-    if (ready && document.body.classList.contains("detail")) {
+    if (ready && slot && document.body.classList.contains("detail")) {
       pose();
       renderer.render(scene, camera);
     }
@@ -327,16 +351,34 @@ export function startBackPeel(opts: { canvas: HTMLCanvasElement; slot: HTMLEleme
   );
   const ro = new ResizeObserver(() => layout());
   ro.observe(canvas);
-  ro.observe(word);
   document.fonts?.ready.then(() => !disposed && layout());
   kick();
 
   return {
+    attach(host, s, w) {
+      slot = s;
+      word = w;
+      host.appendChild(canvas);
+      ro.observe(w);
+      layout();
+      kick();
+    },
+    detach() {
+      if (word) {
+        ro.unobserve(word);
+        word.style.removeProperty("--peel");
+      }
+      canvas.remove();
+      slot = word = null;
+      hovered = false;
+      p = 0; // the next page's back link starts whole
+    },
     hover(on) {
       hovered = on;
       kick();
     },
     dispose() {
+      if (shared === this) shared = null;
       disposed = true;
       cancelAnimationFrame(raf);
       ac.abort();

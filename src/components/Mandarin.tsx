@@ -4,6 +4,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef } from "react";
 import { current } from "@/portfolio/current";
 import { slugFromPath } from "@/portfolio/projects";
+import { preloadBackPeel } from "@/portfolio/backPeel";
 import { startScene } from "@/portfolio/scene";
 
 /** The mandarin menu: canvas + HUD. Starts the scene once and tells it about every address change. */
@@ -18,7 +19,13 @@ export default function Mandarin() {
       back: () => (moved.current > 1 ? history.back() : router.push("/")),
     });
     current.scene = scene;
+    // set up the project pages' back button while the visitor is still on the home page (see backPeel)
+    const later = setTimeout(() => {
+      if ("requestIdleCallback" in window) requestIdleCallback(preloadBackPeel, { timeout: 3000 });
+      else preloadBackPeel();
+    }, 2500);
     return () => {
+      clearTimeout(later);
       scene.dispose();
       current.scene = null;
     };

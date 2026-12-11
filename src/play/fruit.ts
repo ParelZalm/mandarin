@@ -16,9 +16,13 @@ export interface Fruit {
   shape: FruitShape;
 }
 
-/** Load the fruit (assets: URL of public/assets/, with a trailing slash). */
-export async function loadFruit(assets: string, renderer: THREE.WebGLRenderer): Promise<Fruit> {
-  const [tex, gltf] = await Promise.all([loadFruitTextures(assets, renderer), new GLTFLoader().loadAsync(assets + "mandarin.glb")]);
+/** Load the fruit (assets: URL of public/assets/, with a trailing slash). small: a 1024 px copy of the segment atlas,
+ *  for a fruit drawn only a few dozen px wide (uploading the full 4096 px one costs a noticeable frame). */
+export async function loadFruit(assets: string, renderer: THREE.WebGLRenderer, opts: { small?: boolean } = {}): Promise<Fruit> {
+  const [tex, gltf] = await Promise.all([
+    loadFruitTextures(assets, renderer, opts.small),
+    new GLTFLoader().loadAsync(assets + "mandarin.glb"),
+  ]);
   const root = gltf.scene;
   root.scale.setScalar(FRUIT_SCALE);
   const segMat = segmentMaterial(tex), pith = pithMaterial(tex, false), membrane = pithMaterial(tex, true);

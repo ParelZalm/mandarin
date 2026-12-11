@@ -1,26 +1,23 @@
 "use client";
 import Link from "next/link";
 import { useEffect, useRef } from "react";
-import { type BackPeel, startBackPeel } from "@/portfolio/backPeel";
+import { backPeel } from "@/portfolio/backPeel";
 
-/** "Back" with a small mandarin beside it; hovering peels it into an arrow (src/portfolio/backPeel.ts). */
+/** "Back" with a small mandarin beside it; hovering peels it into an arrow (src/portfolio/backPeel.ts). The peel's
+ *  canvas is made once for the whole visit and only lent to this link while it is on the page. */
 export default function BackLink({ onBack }: { onBack: (e: React.MouseEvent) => void }) {
-  const canvas = useRef<HTMLCanvasElement>(null), slot = useRef<HTMLSpanElement>(null), word = useRef<HTMLElement>(null);
-  const peel = useRef<BackPeel | null>(null);
+  const host = useRef<HTMLSpanElement>(null), slot = useRef<HTMLSpanElement>(null), word = useRef<HTMLElement>(null);
 
   useEffect(() => {
-    const p = startBackPeel({ canvas: canvas.current!, slot: slot.current!, word: word.current!, assets: `${location.origin}/assets/` });
-    peel.current = p;
-    return () => {
-      p.dispose();
-      peel.current = null;
-    };
+    const p = backPeel();
+    p.attach(host.current!, slot.current!, word.current!);
+    return () => p.detach();
   }, []);
 
-  const hover = (on: boolean) => () => peel.current?.hover(on);
+  const hover = (on: boolean) => () => backPeel().hover(on);
   return (
     <>
-      <canvas className="peel-back" ref={canvas} aria-hidden="true" />
+      <span ref={host} />
       <Link className="back" href="/" onClick={onBack} onPointerEnter={hover(true)} onPointerLeave={hover(false)}
         onFocus={hover(true)} onBlur={hover(false)}>
         <span className="peel-slot" ref={slot} aria-hidden="true" />
