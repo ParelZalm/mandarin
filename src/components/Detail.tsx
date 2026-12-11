@@ -3,6 +3,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { current } from "@/portfolio/current";
+import BackLink from "./BackLink";
 import { PROJECTS, bySlug, makeImage, slug, slugFromPath } from "@/portfolio/projects";
 
 const nn = (i: number) => String(i + 1).padStart(2, "0");
@@ -28,18 +29,13 @@ export default function Detail() {
       {p && (
         <>
           <div className="d-head">
-            <Link
-              className="back"
-              href="/"
-              onClick={(e) => {
+            <BackLink
+              onBack={(e) => {
                 if (!plain(e) || !current.scene) return;
                 e.preventDefault();
                 current.scene.back();
               }}
-            >
-              <b>← Mandarin</b>
-              <span>Selected work</span>
-            </Link>
+            />
           </div>
           <div className="d-hero">
             <div className="d-kicker">{`${nn(k)} · ${p.kind} · ${p.year}`}</div>
