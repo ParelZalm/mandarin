@@ -1,0 +1,13 @@
+/* Shared by every page: colours, type, a full-screen canvas page that never scrolls itself. */
+:root {
+  --bg: #121113;
+  --ink: #f4efe7;
+  --muted: #a89f93;
+  --accent: #f59a2c;
+  --glass: rgba(26, 23, 21, 0.72);
+  --line: rgba(255, 255, 255, 0.09);
+  --radius: 16px;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
+  font-family: "Inter", system-ui, sans-serif; overflow: hidden; -webkit-font-smoothing: antialiased; }

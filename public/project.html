@@ -3,79 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Project · Mandarin</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet">
-<style>
-  :root { --bg: #121113; --ink: #f4efe7; --muted: #a89f93; --accent: #f59a2c; --line: rgba(255, 255, 255, 0.09); }
-  * { box-sizing: border-box; }
-  html, body { margin: 0; background: var(--bg); color: var(--ink); font-family: "Inter", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
-  a { color: inherit; }
-  header { position: fixed; z-index: 2; inset: 0 0 auto 0; display: flex; justify-content: space-between; align-items: center;
-    padding: clamp(16px, 4vh, 40px) clamp(16px, 4vw, 48px); }
-  .back { text-decoration: none; display: flex; flex-direction: column; }
-  .back b { font-family: "Instrument Serif", serif; font-weight: 400; font-size: 28px; }
-  .back span { color: var(--muted); font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; }
-  .hero { position: relative; height: 88vh; min-height: 420px; overflow: hidden; }
-  .hero .img { position: absolute; inset: 0; background-size: cover; background-position: center; filter: brightness(0.7); }
-  .hero::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to top, var(--bg) 0%, rgba(18,17,19,0) 55%); }
-  .hero h1 { position: absolute; z-index: 1; left: clamp(16px, 4vw, 48px); bottom: clamp(16px, 5vh, 56px); margin: 0;
-    font-family: "Instrument Serif", serif; font-weight: 400; font-size: clamp(84px, 16vw, 260px); line-height: 0.85; letter-spacing: -0.02em; }
-  main { max-width: 1100px; margin: 0 auto; padding: 24px clamp(16px, 4vw, 48px) 96px; display: grid; grid-template-columns: 1fr 2fr; gap: 48px; }
-  .meta dt { color: var(--muted); font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; margin-top: 18px; }
-  .meta dd { margin: 6px 0 0; font-size: 15px; }
-  .copy p { margin: 0 0 20px; font-size: clamp(18px, 2vw, 24px); line-height: 1.5; color: #e6ded3; }
-  .copy .lede { font-family: "Instrument Serif", serif; font-size: clamp(28px, 3.2vw, 40px); line-height: 1.15; color: var(--ink); }
-  .next { display: block; border-top: 1px solid var(--line); padding: 40px clamp(16px, 4vw, 48px) 64px; text-decoration: none; }
-  .next span { color: var(--muted); font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; }
-  .next b { display: block; margin-top: 8px; font-family: "Instrument Serif", serif; font-weight: 400; font-size: clamp(48px, 8vw, 110px); line-height: 1; }
-  .next:hover b { color: var(--accent); }
-  @media (max-width: 760px) { main { grid-template-columns: 1fr; gap: 8px; } .hero { height: 70vh; } }
-</style>
+<title>Mandarin</title>
+<!-- project pages are projects/<slug>/ now: this keeps old project.html?p=<slug> links working -->
+<script>var p = new URLSearchParams(location.search).get("p"); location.replace(p ? "projects/" + encodeURIComponent(p) + "/" + location.hash : "./");</script>
 </head>
-<body>
-<header><a class="back" href="index.html"><b>← Mandarin</b><span>Selected work</span></a></header>
-<section class="hero"><div class="img"></div><h1></h1></section>
-<main>
-  <dl class="meta"></dl>
-  <div class="copy"><p class="lede"></p><p>Placeholder case study text: replace with the project's story, process and results.</p></div>
-</main>
-<a class="next" href="#"><span>Next project</span><b></b></a>
-<script>
-/* placeholder content: keep in sync with PROJECTS in index.src.html (or point each project's `url` at a real page) */
-const PROJECTS = [
-  { title: "Orchard",  kind: "Brand identity",      year: 2026, tags: ["Identity", "Type", "Motion"],     pal: ["#f2b544", "#e0562a", "#2b1b14"], copy: "A living identity for a cooperative of growers: a mark that ripens with the seasons and a type system cut from crate stencils." },
-  { title: "Zest",     kind: "E-commerce",          year: 2025, tags: ["Web", "Commerce", "UX"],          pal: ["#c7e86a", "#2f8f5b", "#101c16"], copy: "Fresh-produce subscriptions with a checkout that takes under a minute and a weekly box you can rearrange by dragging." },
-  { title: "Peel & Co", kind: "Packaging system",   year: 2025, tags: ["Packaging", "Print"],             pal: ["#f7d9b0", "#d9792e", "#3a2316"], copy: "A modular packaging family that unfolds like a peeled fruit, printed with one spot colour on recycled board." },
-  { title: "Grove",    kind: "Mobile app",          year: 2024, tags: ["iOS", "Android", "Product"],      pal: ["#9fd8c4", "#2e6f7a", "#0f1d22"], copy: "A field app for orchard teams: offline-first harvest logging, tree health at a glance, and a calm, glove-friendly UI." },
-  { title: "Citrine",  kind: "Editorial website",   year: 2024, tags: ["Editorial", "CMS", "Web"],        pal: ["#ffe27a", "#e9a23b", "#241a0e"], copy: "A slow-food magazine online: long reads with generous type, recipe cards that print well, and seasonal colour themes." },
-  { title: "Segment",  kind: "Data dashboard",      year: 2024, tags: ["Data viz", "SaaS"],               pal: ["#b6c2ff", "#5b5fd6", "#14142a"], copy: "Supply-chain analytics that show every crate from tree to shelf, with alerts designed to be read in two seconds." },
-  { title: "Pith",     kind: "Campaign",            year: 2023, tags: ["Campaign", "Social", "OOH"],      pal: ["#f4f0e6", "#c9b79c", "#2b2620"], copy: "A campaign about the overlooked parts: close-up photography, honest copy, and posters that rewarded a second look." },
-  { title: "Rind",     kind: "Product launch film", year: 2023, tags: ["Film", "3D", "Sound"],            pal: ["#ff9c6b", "#c2412d", "#1e0f0c"], copy: "A sixty-second launch film built from macro footage and procedural 3D, scored with recorded kitchen sounds." },
-  { title: "Pulp",     kind: "Design system",       year: 2022, tags: ["Design system", "Tokens", "Docs"], pal: ["#ffc49a", "#f07a3a", "#1d1410"], copy: "One component library for five product teams: tokens, accessible primitives, and docs people actually open." },
-  { title: "Navel",    kind: "Exhibition",          year: 2022, tags: ["Spatial", "Wayfinding"],          pal: ["#e7c7ff", "#8d58c9", "#1a1022"], copy: "An exhibition on the botany of citrus, with wayfinding that follows the segments of a fruit through ten rooms." }
-];
-const slug = (p) => p.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-function makeImage(p, i, w = 1600, h = 1000) {
-  const c = document.createElement("canvas"); c.width = w; c.height = h; const g = c.getContext("2d");
-  const lg = g.createLinearGradient(0, 0, w, h); lg.addColorStop(0, p.pal[0]); lg.addColorStop(0.55, p.pal[1]); lg.addColorStop(1, p.pal[2]);
-  g.fillStyle = lg; g.fillRect(0, 0, w, h);
-  g.globalAlpha = 0.9; g.fillStyle = p.pal[0];
-  g.beginPath(); g.arc(w * (0.68 + 0.08 * Math.sin(i)), h * 0.46, h * 0.34, 0, Math.PI * 2); g.fill();
-  g.globalAlpha = 0.18; g.strokeStyle = "#fff"; g.lineWidth = 1;
-  for (let x = 0; x < w; x += 48) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke(); }
-  return c.toDataURL("image/jpeg", 0.86);
-}
-const i = Math.max(0, PROJECTS.findIndex((p) => slug(p) === new URLSearchParams(location.search).get("p")));
-const p = PROJECTS[i], n = PROJECTS[(i + 1) % PROJECTS.length];
-document.title = `${p.title} · Mandarin`;
-document.querySelector(".hero .img").style.backgroundImage = `url(${makeImage(p, i)})`;
-document.querySelector(".hero h1").textContent = p.title;
-document.querySelector(".lede").textContent = p.copy;
-document.querySelector(".meta").innerHTML = [["Project", `${String(i + 1).padStart(2, "0")} / ${PROJECTS.length}`], ["Discipline", p.kind],
-  ["Year", p.year], ["Scope", p.tags.join(", ")]].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
-const nx = document.querySelector(".next"); nx.href = `project.html?p=${slug(n)}`; nx.querySelector("b").textContent = `${n.title} →`;
-</script>
+<body style="background: #121113; color: #f4efe7; font-family: system-ui, sans-serif">
+<noscript><p><a href="./" style="color: inherit">Mandarin: selected work</a></p></noscript>
 </body>
 </html>
