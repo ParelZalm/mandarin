@@ -766,13 +766,14 @@ function updateZoom(dt) {
   }
   Z.seg.mesh.updateWorldMatrix(true, false); Z.box.setFromObject(Z.seg.mesh).getCenter(Z.P);   // it may still be sliding
   const e = ease(Z.z);
-  camera.position.copy(tmp).lerp(Z.P, 0.86 * e);                              // right up to the flesh
+  const wide = THREE.MathUtils.clamp((camera.aspect - 1.78) / 0.6, 0, 1);      // wider screens go closer so the flesh still fills them
+  camera.position.copy(tmp).lerp(Z.P, (0.93 + 0.035 * wide) * e);             // right up to the flesh
   tmp.copy(AIM).lerp(Z.P, THREE.MathUtils.smoothstep(Z.z, 0, 0.7)); camera.lookAt(tmp); camera.updateMatrixWorld();
   postMat.uniforms.uAper.value = (postMat.userData.aper ?? 45) * (1 + 2 * e);   // the segment in focus, the fruit goes soft
   const b = THREE.MathUtils.smoothstep(Z.z, 0.6, 1);                          // the texture shows, then softens into a background
   postMat.uniforms.uMax.value = (postMat.userData.max ?? 9) * (1 + e) * (1 - 0.92 * b);   // up close the flesh stays crisp
-  canvas.style.filter = b > 0 ? `blur(${(b * 1.5).toFixed(2)}px) brightness(${(1 - 0.22 * b).toFixed(3)}) saturate(${(1 + 0.08 * b).toFixed(3)})` : "";
-  canvas.style.transform = b > 0 ? `scale(${(1 + 0.015 * b).toFixed(4)})` : "";   // keeps the blurred edges off the screen
+  canvas.style.filter = b > 0 ? `blur(${(b * 4).toFixed(2)}px) brightness(${(1 - 0.22 * b).toFixed(3)}) saturate(${(1 + 0.08 * b).toFixed(3)})` : "";
+  canvas.style.transform = b > 0 ? `scale(${(1 + 0.03 * b).toFixed(4)})` : "";   // keeps the blurred edges off the screen
 }
 const cn = document.getElementById("cn"), ct = document.getElementById("ct");
 
