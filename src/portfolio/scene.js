@@ -81,6 +81,23 @@ export function startScene({ push, back }) {
     const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
   }
   const SHARED = { uGround: { value: 0 }, uOccH: { value: 0.2 }, uOccMin: { value: hp("om", 1) } };   // ground height / occlusion height, shared by all segments
+  /** Per vertex: how far (m) it is from the segment's inner edge, the faces that point at the core (local -y). The edge
+   *  curves, so the pith cream can't go by local y alone. Only points near the inside are measured (others: 1). */
+  function innerDistance(g) {
+    const p = g.attributes.position, n = g.attributes.normal, edge = [], d = new Float32Array(p.count).fill(1);
+    for (let k = 0; k < p.count; k++) if (n.getY(k) < -0.6) edge.push(p.getX(k), p.getY(k), p.getZ(k));
+    for (let k = 0; k < p.count; k++) {
+      const x = p.getX(k), y = p.getY(k), z = p.getZ(k);
+      if (y > -0.003) continue;
+      let best = 1;
+      for (let j = 0; j < edge.length; j += 3) {
+        const dx = x - edge[j], dy = y - edge[j + 1], dz = z - edge[j + 2], q = dx * dx + dy * dy + dz * dz;
+        if (q < best) best = q;
+      }
+      d[k] = Math.sqrt(best);
+    }
+    g.setAttribute("aInner", new THREE.BufferAttribute(d, 1));
+  }
   function matcapSegmentMaterial() {      // the video's own lighting: albedo x matcap(view normal) x gain, no re-lighting
     segTex ||= { map: loadTex(TEX.color, true), matcap: loadTex(TEX.matcap, true), normalMap: loadTex(TEX.normal, false),
                  rough: loadTex(TEX.rough, false), spec: specMatcap() };
@@ -95,10 +112,10 @@ export function startScene({ push, back }) {
     m.onBeforeCompile = (sh) => {
       Object.assign(sh.uniforms, u);
       // vFlat: how much this is one of the segment's flat sides (their normals lie along its local x, the tangent)
-      // vInner: the local y of the normal and of the point; the inner edge, where the segment meets the core, is at
-      // local y = -0.0141 and faces -y
-      sh.vertexShader = sh.vertexShader.replace("#include <common>", "#include <common>\nvarying float vWY;\nvarying float vFlat;\nvarying vec2 vInner;")
-        .replace("#include <beginnormal_vertex>", "#include <beginnormal_vertex>\n  vFlat = abs(normalize(objectNormal).x);\n  vInner = vec2(normalize(objectNormal).y, position.y);")
+      // vInner: the local y of the normal (the inner edge, where the segment meets the core, faces -y) and the distance
+      // to that edge (aInner, see innerDistance)
+      sh.vertexShader = sh.vertexShader.replace("#include <common>", "#include <common>\nvarying float vWY;\nvarying float vFlat;\nattribute float aInner;\nvarying vec2 vInner;")
+        .replace("#include <beginnormal_vertex>", "#include <beginnormal_vertex>\n  vFlat = abs(normalize(objectNormal).x);\n  vInner = vec2(normalize(objectNormal).y, aInner);")
         .replace("#include <project_vertex>", "#include <project_vertex>\n  vWY = (modelMatrix * vec4(transformed, 1.0)).y;");
       sh.fragmentShader = sh.fragmentShader.replace("#include <common>", "#include <common>\nuniform float uHi;\nuniform sampler2D uSpec;\nuniform sampler2D uRough;\nuniform float uSpecK;\nuniform float uTrans;\nuniform float uGlaze;\nuniform float uDiff;\nuniform float uGround;\nuniform float uOccH;\nuniform float uOccMin;\nvarying float vWY;\nvarying float vFlat;\nvarying vec2 vInner;\nuniform vec2 uDA;\nuniform vec2 uDB;\nuniform float uTM;")
         .replace(/vec2 uv = vec2\( dot\( x, normal \), dot\( y, normal \) \) \* 0\.495 \+ 0\.5;/, "vec2 uv = normal.xy * 0.495 + 0.5;")
@@ -106,7 +123,7 @@ export function startScene({ push, back }) {
           // ...and the inner edge is the core's cream pith (as pithMaterial), fading into the flesh over the last ~2.5 mm
           // of the flat sides. Coloured here: the atlas around that edge is too thin and patchy to survive mipmapping
           `diffuseColor *= mix(texture2D(map, vMapUv + uDA), texture2D(map, vMapUv + uDB), uTM);
-          float pith = max(smoothstep(-0.4, -0.75, vInner.x), smoothstep(-0.0115, -0.0133, vInner.y));
+          float pith = max(smoothstep(-0.4, -0.75, vInner.x), smoothstep(0.0024, 0.0007, vInner.y));
           diffuseColor.rgb = mix(diffuseColor.rgb, diffuse * 0.42 * vec3(1.0, 0.93, 0.8), pith);`)
         .replace("#include <opaque_fragment>", `
           float gloss = 1.0 - texture2D(uRough, vMapUv).r;                 // wet vesicle domes, matte strands
@@ -259,6 +276,7 @@ export function startScene({ push, back }) {
           for (let k = 0; k < uv.count; k++) uv.setXY(k, (uv.getX(k) + (i % co)) / co, (uv.getY(k) + Math.floor(i / co)) / ro);
           uv.needsUpdate = true;
         }
+        innerDistance(o.geometry);
         o.scale.x *= +(location.hash.match(/gap=([0-9.]+)/)?.[1] ?? 1);   // local x = tangent: close the seams like the video
         o.material = TEX && o.geometry.attributes.uv ? (TEX.matcap && !/lit/.test(location.hash) ? matcapSegmentMaterial() : bakedSegmentMaterial()) : segmentMaterial(rest, segs.length * 7.31);
         segs.push({ mesh: o, rest: o.position.clone(), dir, angle: Math.atan2(dir.z, dir.x), hi: 0, o: 0, target: 0,
