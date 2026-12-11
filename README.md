@@ -1,6 +1,6 @@
 # Mandarin
 
-A portfolio built around a peeled mandarin rendered in WebGL (three.js). Each segment is a project: hover a segment to preview it, click it to slide the segment out with the project in the background, and follow **View project** to the detail page.
+A portfolio built around a peeled mandarin rendered in WebGL (three.js). Each segment is a project: hover a segment to preview it, click it to slide the segment out with the project in the background, and follow **View project** to the detail page: the camera dives into the segment while the rest goes out of focus, the picture blurs away into the project's image, and the detail page sharpens that image into its hero. Review hooks: `index.html#open=3&leave=0.6` holds the dive at that point, `project.html?p=…#arrive` plays the arrival.
 
 **Play** (`/play/`) is a separate toy. The mandarin turns slowly; tap it and it peels itself in one continuous spiral. An unseen hand lifts the stem cap and walks off to the left. The fruit turns to unroll the strip, which tears off along the spiral cut. Swipe across the strip to cut it: the piece that comes free drops onto the table and fades away, and the hand takes the new loose end and goes on. Once the rind is off, whatever the hand still holds is dragged out of the picture and disappears. **Rewrap** starts again.
 

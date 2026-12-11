@@ -103,6 +103,15 @@
   body.open .counter .t { opacity: 0; }
   .counter .t { transition: opacity 0.4s; }
 
+  /* leaving for the project page: the camera dives into the segment (WebGL), everything else steps back and the
+     backdrop - the project's own image - zooms in and blurs; the project page picks up from that blur */
+  body.leaving #hud, body.leaving #story, body.leaving #close, body.leaving #play, body.leaving #float, body.leaving #stage-title {
+    opacity: 0 !important; pointer-events: none !important; transition: opacity 0.35s ease !important; }
+  body.leaving .peek-layer.on { opacity: 1; filter: blur(28px) saturate(1) brightness(0.55); transform: scale(1.12);
+    transition: opacity 0.4s ease, filter 0.95s cubic-bezier(.5,0,.75,0), transform 1s cubic-bezier(.5,0,.75,0); }
+  body.leaving #vignette { opacity: 0; transition: opacity 0.9s ease; }
+  body.leaving canvas#gl { cursor: default; pointer-events: none; }
+
   @media (max-width: 760px) {
     .brand b { font-size: 22px; }
     .counter { display: none; }
@@ -444,7 +453,9 @@ new GLTFLoader().parse(buf.buffer, "", (gltf) => {
   // review hooks: #hover=3 or #open=3 show a state directly (handy for screenshots and deep links)
   const m = location.hash.match(/(hover|open)=(\d+)/);
   if (m) { const s = segs[(+m[2] - 1 + segs.length) % segs.length]; if (m[1] === "open") openProject(s); else { snapTo(s); rot = rotTarget; setHover(s); }
-    for (let i = 0; i < 160; i++) update(0.03); }
+    for (let i = 0; i < 160; i++) update(0.03);
+    const lv = location.hash.match(/[#&]leave=([0-9.]+)/);   // review: #open=3&leave=0.6 holds the dive to the project page there
+    if (lv && m[1] === "open") { leaveTo(story.querySelector(".cta").href); if (leaving) { leaving.hold = +lv[1]; while (leaving.t < leaving.hold) update(0.02); } } }
   if (SOLO) {   // review hook: #solo=T&saz=deg&sel=deg shows segment mesh T alone, spun about its own centre
     const s = segs.find((q) => q.tile === +SOLO - 1);
     root.traverse((o) => { if (o.isMesh && o !== s.mesh) o.visible = false; });
@@ -513,8 +524,8 @@ function sizePost() {
   rt.texture.colorSpace = THREE.SRGBColorSpace; rt.texture.internalFormat = "RGBA8";   // ...and the bytes are stored as-is
   postMat.uniforms.tCol.value = rt.texture; postMat.uniforms.tDep.value = rt.depthTexture;
   postMat.uniforms.uTexel.value.set(1 / v.x, 1 / v.y);
-  postMat.uniforms.uAper.value = hp("dof", 1.6) * 45 * pr * v.y / (900 * pr);
-  postMat.uniforms.uMax.value = 9 * pr * v.y / (900 * pr);
+  postMat.uniforms.uAper.value = postMat.userData.aper = hp("dof", 1.6) * 45 * pr * v.y / (900 * pr);
+  postMat.uniforms.uMax.value = postMat.userData.max = 9 * pr * v.y / (900 * pr);
 }
 
 
@@ -625,6 +636,41 @@ function fillPanel(p) {
 document.getElementById("close").addEventListener("click", closeProject);
 story.querySelector(".prev").addEventListener("click", () => openProject(stepBy(-1)));
 story.querySelector(".next").addEventListener("click", () => openProject(stepBy(1)));
+
+/* ---------- to the project page: dive into the segment, blur, go ---------- */
+let leaving = null;   // { t, href, seg, P: the segment's centre (it may still be sliding out), base: camera position before the dive }
+const LEAVE_S = 1.25;
+function leaveTo(href) {
+  if (leaving) return;
+  try { sessionStorage.setItem("mandarin:arrive", "zoom"); } catch {}   // the project page un-blurs into view
+  if (!openSeg || matchMedia("(prefers-reduced-motion: reduce)").matches) { location.href = href; return; }
+  leaving = { t: 0, href, seg: openSeg, P: new THREE.Vector3(), box: new THREE.Box3(), base: camera.position.clone(), gone: false };
+  setHover(null); document.body.classList.add("leaving");
+}
+story.querySelector(".cta").addEventListener("click", (e) => {
+  const a = e.currentTarget;
+  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || new URL(a.href, location.href).origin !== location.origin) return;
+  e.preventDefault(); leaveTo(a.href);
+});
+// back from the project page (restored from the back/forward cache): undo the dive
+addEventListener("pageshow", (e) => {
+  if (!e.persisted || !leaving) return;
+  leaving = null; document.body.classList.remove("leaving");
+  canvas.style.filter = canvas.style.opacity = ""; resize();
+});
+function updateLeaving(dt) {
+  const L = leaving; L.t = Math.min(L.hold ?? 1, L.t + dt / LEAVE_S);
+  L.seg.mesh.updateWorldMatrix(true, false); L.box.setFromObject(L.seg.mesh).getCenter(L.P);
+  const e = ease(L.t);                                         // glide in, then right up to the segment
+  camera.position.copy(L.base).lerp(L.P, 0.84 * e);
+  tmp.copy(AIM).lerp(L.P, Math.min(1, 1.6 * L.t)); camera.lookAt(tmp); camera.updateMatrixWorld();
+  postMat.uniforms.uAper.value = (postMat.userData.aper ?? 45) * (1 + 3 * e);   // focus moves to the segment, the rest goes soft
+  postMat.uniforms.uMax.value = (postMat.userData.max ?? 9) * (1 + 1.5 * e);
+  const b = THREE.MathUtils.smoothstep(L.t, 0.5, 1);          // then the whole picture blurs away into the project's image
+  canvas.style.filter = b > 0 ? `blur(${(b * 26).toFixed(1)}px)` : "";
+  canvas.style.opacity = String(1 - THREE.MathUtils.smoothstep(L.t, 0.72, 1));
+  if (L.t >= 1 && !L.gone && L.hold === undefined) { L.gone = true; location.href = L.href; }
+}
 const cn = document.getElementById("cn"), ct = document.getElementById("ct");
 
 /* ---------- loop ---------- */
@@ -681,7 +727,8 @@ function loop() {
   SHARED.uGround.value = groundY + stage.position.y;
   if (rt) {                                                   // focus on the front of the fruit, like the video
     focusP.set(0, groundY + fruitH * 0.5, 0).add(stage.position);
-    postMat.uniforms.uFocus.value = camera.position.distanceTo(focusP) - fruitR * hp("ff", 0.55);
+    postMat.uniforms.uFocus.value = leaving ? camera.position.distanceTo(leaving.P)
+      : camera.position.distanceTo(focusP) - fruitR * hp("ff", 0.55);
     renderer.setRenderTarget(rt); renderer.render(scene, camera);
     renderer.setRenderTarget(null); renderer.render(postScene, postCam);
   } else renderer.render(scene, camera);
@@ -690,6 +737,7 @@ function loop() {
 function update(dt) {
   if (!down) rot += (rotTarget - rot) * (1 - Math.exp(-dt * 7)); else rot += (rotTarget - rot) * (1 - Math.exp(-dt * 18));
   turn.rotation.y = rot; lockTiles(rot);
+  if (leaving) updateLeaving(dt);
 
   // open: once the turn has settled, the segment slides out of its slot to the right, like a page
   if (pendingOpen && Math.abs(rotTarget - rot) < 0.035) { pendingOpen.target = 1; pendingOpen = null; document.body.classList.add("open"); }

@@ -32,7 +32,21 @@
   .next b { display: block; margin-top: 8px; font-family: "Instrument Serif", serif; font-weight: 400; font-size: clamp(48px, 8vw, 110px); line-height: 1; }
   .next:hover b { color: var(--accent); }
   @media (max-width: 760px) { main { grid-template-columns: 1fr; gap: 8px; } .hero { height: 70vh; } }
+
+  /* arriving from the home page (or the previous project): the hero un-blurs out of the zoom, then the page rises in */
+  @view-transition { navigation: auto; }
+  html.arrive .hero .img { animation: unblur 1.15s cubic-bezier(.2,.7,.2,1) both; }
+  html.arrive .hero h1 { animation: rise 0.9s 0.4s cubic-bezier(.2,.8,.2,1) both; }
+  html.arrive header, html.arrive main, html.arrive .next { animation: fade 0.8s 0.6s ease both; }
+  @keyframes unblur { from { filter: blur(28px) brightness(0.55); transform: scale(1.12); } to { filter: blur(0) brightness(0.7); transform: none; } }
+  @keyframes rise { from { opacity: 0; transform: translateY(0.18em); } }
+  @keyframes fade { from { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { html.arrive * { animation: none !important; } }
 </style>
+<script>
+  // set by the page we came from (or #arrive, for review): play the reveal (before the first paint, so the sharp page never flashes)
+  try { if (sessionStorage.getItem("mandarin:arrive") || /[#&]arrive/.test(location.hash)) { sessionStorage.removeItem("mandarin:arrive"); document.documentElement.classList.add("arrive"); } } catch (e) {}
+</script>
 </head>
 <body>
 <header><a class="back" href="index.html"><b>← Mandarin</b><span>Selected work</span></a></header>
@@ -76,6 +90,7 @@ document.querySelector(".lede").textContent = p.copy;
 document.querySelector(".meta").innerHTML = [["Project", `${String(i + 1).padStart(2, "0")} / ${PROJECTS.length}`], ["Discipline", p.kind],
   ["Year", p.year], ["Scope", p.tags.join(", ")]].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
 const nx = document.querySelector(".next"); nx.href = `project.html?p=${slug(n)}`; nx.querySelector("b").textContent = `${n.title} →`;
+nx.addEventListener("click", () => { try { sessionStorage.setItem("mandarin:arrive", "next"); } catch (e) {} });
 </script>
 </body>
 </html>
