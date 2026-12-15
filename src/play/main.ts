@@ -1,8 +1,8 @@
 import * as THREE from "three";
-import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { loadFruitTextures, pithMaterial, rindDepthMaterial, rindMaterial, segmentMaterial } from "./materials";
+import { loadFruit } from "./fruit";
+import { rindDepthMaterial, rindMaterial } from "./materials";
 import { AutoPeeler } from "./auto";
-import { FruitShape, PEEL_ROWS, PeelSim } from "./peel";
+import { PEEL_ROWS, PeelSim } from "./peel";
 import { PeelMesh } from "./peelMesh";
 
 /* Play: the mandarin turns slowly; tap it and it peels itself in one continuous spiral. An unseen hand lifts the
@@ -14,7 +14,6 @@ import { PeelMesh } from "./peelMesh";
  *  Returns a function that stops it and lets go of the GPU, for when the page is left. */
 export function startPlay(assets: string): () => void {
   const ASSETS = assets;
-  const S = 10; // model is in metres; scene units = decimetres (same as the portfolio)
   const hashNum = (k: string, d: number) => +(location.hash.match(new RegExp(`[#&]${k}=([0-9.]+)`))?.[1] ?? d);
   const hashFlag = (k: string) => new RegExp(`[#&]${k}(&|=|$)`).test(location.hash);
 
@@ -64,37 +63,11 @@ export function startPlay(assets: string): () => void {
 
   /* ---------- load ---------- */
   async function init() {
-    const tex = await loadFruitTextures(ASSETS, renderer);
-    const gltf = await new GLTFLoader().loadAsync(ASSETS + "mandarin.glb");
+    const f = await loadFruit(ASSETS, renderer);
     if (disposed) return;
-    const root = gltf.scene;
-    root.scale.setScalar(S);
-    const segMat = segmentMaterial(tex), pith = pithMaterial(tex, false), membrane = pithMaterial(tex, true);
-    const meshes: THREE.Mesh[] = [];
-    root.traverse((o) => {
-      if (!(o as THREE.Mesh).isMesh) return;
-      const m = o as THREE.Mesh;
-      m.castShadow = true;
-      if (m.name.startsWith("GEO-segment")) {
-        // per-segment texture: tile i of the 4x3 atlas belongs to segment i
-        const i = parseInt(m.name.match(/(\d+)$/)![1]) - 1, uv = m.geometry.attributes.uv;
-        for (let k = 0; k < uv.count; k++) uv.setXY(k, (uv.getX(k) + (i % 4)) / 4, (uv.getY(k) + Math.floor(i / 4)) / 3);
-        uv.needsUpdate = true;
-        m.material = segMat;
-      } else m.material = m.name.includes("membrane") ? membrane : pith;
-      meshes.push(m);
-    });
+    const { tex, root, shape } = f;
     fruit.add(root);
-
-    // centre the fruit on its vertical axis and measure its silhouette (radius per polar angle)
-    root.updateMatrixWorld(true);
-    const box = new THREE.Box3();
-    meshes.forEach((m) => box.expandByObject(m));
-    root.position.x -= (box.min.x + box.max.x) / 2;
-    root.position.z -= (box.min.z + box.max.z) / 2;
-    root.updateMatrixWorld(true);
-    groundY = box.min.y;
-    const shape = measureShape(meshes, (box.min.y + box.max.y) / 2);
+    groundY = f.groundY;
 
     sim = new PeelSim(shape, { turns: hashNum("turns", 3), spacing: 0.04, thick: 0.02, gap: 0.004, gravity: hashNum("g", 30) });
     liftRest = sim.p.gap + sim.p.thick; // the rind lifts the fruit off the ground by its thickness
@@ -129,31 +102,6 @@ export function startPlay(assets: string): () => void {
     syncFruit();
     peelMesh.update();
     raf = requestAnimationFrame(loop);
-  }
-
-  function measureShape(meshes: THREE.Mesh[], cy: number): FruitShape {
-    const B = 120, rmax = new Float32Array(B), v = new THREE.Vector3();
-    for (const m of meshes) {
-      const p = m.geometry.attributes.position;
-      for (let k = 0; k < p.count; k++) {
-        v.fromBufferAttribute(p, k).applyMatrix4(m.matrixWorld);
-        const dy = v.y - cy, d = Math.hypot(v.x, dy, v.z);
-        const b = Math.min(B - 1, Math.floor((Math.acos(Math.max(-1, Math.min(1, dy / d))) / Math.PI) * B));
-        rmax[b] = Math.max(rmax[b], d);
-      }
-    }
-    // envelope: widen each bin to its neighbours' maximum (no dents), fill gaps, then smooth
-    let r = Float32Array.from(rmax, (_, b) => Math.max(...[-2, -1, 0, 1, 2].map((o) => rmax[Math.max(0, Math.min(B - 1, b + o))])));
-    for (let b = 0; b < B; b++) if (r[b] === 0) r[b] = r[b - 1] || r.find((x) => x > 0)!;
-    for (let pass = 0; pass < 4; pass++)
-      r = Float32Array.from(r, (x, b) => 0.25 * r[Math.max(0, b - 1)] + 0.5 * x + 0.25 * r[Math.min(B - 1, b + 1)]);
-    return {
-      cy,
-      rFlesh(th: number) {
-        const f = Math.max(0, Math.min(B - 1.001, (th / Math.PI) * B - 0.5)), i = Math.floor(f), t = f - i;
-        return r[i] * (1 - t) + r[Math.min(i + 1, B - 1)] * t;
-      },
-    };
   }
 
   function contactShadow(R: number): THREE.Mesh {

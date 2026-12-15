@@ -26,7 +26,7 @@ export interface FruitTextures {
   gain: number;
 }
 
-export async function loadFruitTextures(base: string, renderer: THREE.WebGLRenderer): Promise<FruitTextures> {
+export async function loadFruitTextures(base: string, renderer: THREE.WebGLRenderer, small = false): Promise<FruitTextures> {
   const loader = new THREE.TextureLoader();
   const load = async (url: string, srgb: boolean) => {
     const t = await loader.loadAsync(base + url);
@@ -36,7 +36,7 @@ export async function loadFruitTextures(base: string, renderer: THREE.WebGLRende
     return t;
   };
   const [map, matcap, meta] = await Promise.all([
-    load("seg_color.jpg", true),
+    load(small ? "seg_color_1k.jpg" : "seg_color.jpg", true),
     load("matcap.png", true),
     fetch(base + "matcap.json").then((r) => r.json() as Promise<{ gain: number }>),
   ]);
