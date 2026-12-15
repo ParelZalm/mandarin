@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
-import { PROJECTS, makeImage, slug } from "./projects";
+import { PROJECTS, coverOf, makeImage, slug } from "./projects";
 
 /**
  * The portfolio scene: the peeled mandarin, turning, hover, opening a segment, and the zoom into a project page.
@@ -467,8 +467,9 @@ export function startScene({ push, back }) {
   }, { signal });
 
   /* ---------- HTML: peek, floating card, panel ---------- */
-  const IMGS = PROJECTS.map((p, i) => makeImage(p, i));
-  const BACKS = PROJECTS.map((p, i) => makeImage(p, i, 1600, 1000, true));
+  // a real project shows its cover screenshot; a placeholder gets a drawn stand-in
+  const IMGS = PROJECTS.map((p, i) => coverOf(p) || makeImage(p, i));
+  const BACKS = PROJECTS.map((p, i) => coverOf(p) || makeImage(p, i, 1600, 1000, true));
   const peekLayers = [...document.querySelectorAll(".peek-layer")]; let peekIdx = -1, peekFlip = 0;
   function setPeek(i) {
     if (i === peekIdx) return; peekIdx = i; peekFlip ^= 1;
@@ -482,7 +483,7 @@ export function startScene({ push, back }) {
     if (s) {
       const p = PROJECTS[s.index];
       floatEl.querySelector(".thumb").style.backgroundImage = `url(${IMGS[s.index]})`;
-      floatEl.querySelector("b").textContent = `${String(s.index + 1).padStart(2, "0")} — ${p.title}`;
+      floatEl.querySelector("b").textContent = `${String(s.index + 1).padStart(2, "0")} · ${p.title}`;
       floatEl.querySelector("span").textContent = p.kind;
       floatEl.classList.add("show"); setPeek(s.index);
     } else { floatEl.classList.remove("show"); if (!openSeg) setPeek(current); }
@@ -703,7 +704,7 @@ export function startScene({ push, back }) {
     const c = nearestSeg(rot);
     if (c.index !== current || !ct.textContent) {
       current = c.index; cn.innerHTML = `${String(current + 1).padStart(2, "0")}<small> / ${segs.length}</small>`;
-      ct.textContent = `${PROJECTS[current].title} — ${PROJECTS[current].kind}`;
+      ct.textContent = `${PROJECTS[current].title} · ${PROJECTS[current].kind}`;
       if (!hovered && !openSeg) setPeek(current);
     }
     // floating image tracks the hovered segment
